@@ -39,6 +39,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
 
 /**
@@ -54,7 +55,24 @@ public class S3Service {
     public record LocalPartUploadResult(String eTag, long sizeBytes) {
     }
 
-    public record CompletedMultipartResult(String versionId, long sizeBytes, String checksum) {
+    public record AssembledObjectResult(String versionId, String eTag, long sizeBytes) {
+    }
+
+    public record ObjectInspectionResult(
+            String key,
+            long sizeBytes,
+            String eTag,
+            String versionId,
+            String contentType,
+            boolean filesphereManaged,
+            Instant lastModified,
+            String serverSideEncryption) {
+    }
+
+    public record CompletedMultipartResult(String versionId, String eTag, long sizeBytes, String checksum) {
+        public CompletedMultipartResult(String versionId, long sizeBytes, String checksum) {
+            this(versionId, null, sizeBytes, checksum);
+        }
     }
 
     public record UploadedPartInfo(int partNumber, String eTag, long sizeBytes) {
@@ -82,25 +100,25 @@ public class S3Service {
         this(null, null, "local", "", "", "filesphere-storage", null);
     }
 
-    @Autowired
     public S3Service(
-            @Autowired(required = false) S3Client s3Client,
-            @Autowired(required = false) S3Presigner s3Presigner,
-            @Value("${app.storage.provider:local}") String storageProvider,
-            @Value("${aws.s3.bucket-name:}") String bucketName,
-            @Value("${aws.s3.kms-key-id:}") String kmsKeyId,
-            @Value("${app.storage.local-dir:filesphere-storage}") String localDir) {
-        this(s3Client, s3Presigner, storageProvider, bucketName, kmsKeyId, localDir, null);
-    }
-
-    S3Service(
             S3Client s3Client,
             S3Presigner s3Presigner,
             String storageProvider,
             String bucketName,
             String kmsKeyId,
-            String localDir,
-            String explicitEncryptionKey) {
+            String localDir) {
+        this(s3Client, s3Presigner, storageProvider, bucketName, kmsKeyId, localDir, null);
+    }
+
+    @Autowired
+    S3Service(
+            @Autowired(required = false) S3Client s3Client,
+            @Autowired(required = false) S3Presigner s3Presigner,
+            @Value("${app.storage.provider:local}") String storageProvider,
+            @Value("${aws.s3.bucket-name:}") String bucketName,
+            @Value("${aws.s3.kms-key-id:}") String kmsKeyId,
+            @Value("${app.storage.local-dir:filesphere-storage}") String localDir,
+            @Value("${app.storage.local-encryption-key:}") String explicitEncryptionKey) {
         this.s3Client = s3Client;
         this.s3Presigner = s3Presigner;
         this.storageProvider = (storageProvider != null && !storageProvider.isBlank())
@@ -312,6 +330,146 @@ public class S3Service {
         return completeLocalMultipartUpload(key, uploadId, expectedSize, parts, expectedChecksum);
     }
 
+    public AssembledObjectResult assembleS3OrReconcileMultipartUpload(String key,
+                                                                      String uploadId,
+                                                                      List<CompletedPartInfo> parts) {
+        if (!isS3Mode()) {
+            Optional<ObjectInspectionResult> existing = inspectObjectMetadata(key);
+            if (existing.isPresent()) {
+                ObjectInspectionResult info = existing.get();
+                return new AssembledObjectResult(info.versionId(), info.eTag(), info.sizeBytes());
+            }
+            throw new ResourceNotFoundException("Local multipart object has not been assembled yet.");
+        }
+        return assembleS3MultipartObject(key, uploadId, parts);
+    }
+
+    public CompletedMultipartResult verifyCompletedMultipartObject(String key,
+                                                                     long expectedSize,
+                                                                     String expectedChecksum,
+                                                                     boolean deleteOnIntegrityMismatch) {
+        if (!isS3Mode()) {
+            ObjectInspectionResult meta = inspectObjectMetadata(key)
+                    .orElseThrow(() -> new ResourceNotFoundException("Completed object not found in local storage."));
+            if (meta.sizeBytes() != expectedSize) {
+                if (deleteOnIntegrityMismatch) {
+                    try { Files.deleteIfExists(resolveKey(key)); } catch (IOException ignored) {}
+                }
+                throw new InvalidRequestException(
+                        "Uploaded size (" + meta.sizeBytes() + " bytes) does not match declared size (" + expectedSize + " bytes).");
+            }
+            String checksum;
+            try (InputStream in = getObjectStream(key)) {
+                checksum = FileUtils.sha256Hex(in);
+            } catch (IOException e) {
+                throw new StorageException("Could not read local stored file during verification.", e);
+            }
+            if (expectedChecksum != null && !expectedChecksum.isBlank()
+                    && !checksum.equalsIgnoreCase(expectedChecksum.trim())) {
+                if (deleteOnIntegrityMismatch) {
+                    try { Files.deleteIfExists(resolveKey(key)); } catch (IOException ignored) {}
+                }
+                throw new InvalidRequestException("Uploaded SHA-256 checksum does not match expected checksum.");
+            }
+            return new CompletedMultipartResult(meta.versionId(), meta.eTag(), meta.sizeBytes(), checksum);
+        }
+
+        ObjectInspectionResult head = inspectObjectMetadata(key)
+                .orElseThrow(() -> new ResourceNotFoundException("Completed object not found in AWS S3."));
+        return verifyS3ObjectMetadataAndChecksum(key, expectedSize, expectedChecksum, head, deleteOnIntegrityMismatch);
+    }
+
+    public Optional<ObjectInspectionResult> inspectObjectMetadata(String key) {
+        if (isS3Mode()) {
+            try {
+                HeadObjectResponse head = s3Client.headObject(HeadObjectRequest.builder()
+                        .bucket(bucketName)
+                        .key(key)
+                        .build());
+                long size = head.contentLength() != null ? head.contentLength() : -1L;
+                String eTag = normalizeQuotedEtag(head.eTag());
+                boolean managed = head.metadata() != null
+                        && "true".equalsIgnoreCase(head.metadata().get("filesphere-managed"));
+                return Optional.of(new ObjectInspectionResult(
+                        key,
+                        size,
+                        eTag,
+                        head.versionId(),
+                        head.contentType(),
+                        managed,
+                        head.lastModified(),
+                        head.serverSideEncryptionAsString()));
+            } catch (S3Exception e) {
+                if (e.statusCode() == 404) {
+                    return Optional.empty();
+                }
+                throw translateS3Exception("inspect object metadata", e);
+            } catch (SdkException e) {
+                throw translateS3Exception("inspect object metadata", e);
+            }
+        }
+
+        Path target = resolveKey(key);
+        if (!Files.exists(target) || !Files.isRegularFile(target)) {
+            return Optional.empty();
+        }
+        long plainBytes = 0L;
+        byte[] buffer = new byte[STREAM_BUFFER_SIZE];
+        try (InputStream in = getLocalDecryptedStream(key)) {
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                plainBytes += read;
+            }
+        } catch (IOException e) {
+            throw new StorageException("Could not inspect encrypted local file.", e);
+        }
+        try {
+            return Optional.of(new ObjectInspectionResult(
+                    key,
+                    plainBytes,
+                    null,
+                    "local-existing",
+                    null,
+                    true,
+                    Files.getLastModifiedTime(target).toInstant(),
+                    "AES-256-GCM"));
+        } catch (IOException e) {
+            throw new StorageException("Could not read local file timestamp.", e);
+        }
+    }
+
+    public List<ObjectInspectionResult> listManagedObjects(String prefix) {
+        if (!isS3Mode()) {
+            return List.of();
+        }
+        List<ObjectInspectionResult> results = new ArrayList<>();
+        String continuationToken = null;
+        try {
+            do {
+                ListObjectsV2Request.Builder req = ListObjectsV2Request.builder().bucket(bucketName);
+                if (prefix != null && !prefix.isBlank()) {
+                    req.prefix(prefix);
+                }
+                if (continuationToken != null) {
+                    req.continuationToken(continuationToken);
+                }
+                ListObjectsV2Response page = s3Client.listObjectsV2(req.build());
+                if (page.contents() != null) {
+                    for (S3Object obj : page.contents()) {
+                        if (obj.key() == null || obj.key().endsWith("/")) {
+                            continue;
+                        }
+                        inspectObjectMetadata(obj.key()).ifPresent(results::add);
+                    }
+                }
+                continuationToken = Boolean.TRUE.equals(page.isTruncated()) ? page.nextContinuationToken() : null;
+            } while (continuationToken != null);
+            return results;
+        } catch (SdkException e) {
+            throw translateS3Exception("list bucket objects", e);
+        }
+    }
+
     public void abortMultipartUpload(String key, String uploadId) {
         if (uploadId == null || uploadId.isBlank()) {
             return;
@@ -438,11 +596,7 @@ public class S3Service {
         }
     }
 
-    private CompletedMultipartResult completeS3MultipartUpload(String key,
-                                                               String uploadId,
-                                                               long expectedSize,
-                                                               List<CompletedPartInfo> parts,
-                                                               String expectedChecksum) {
+    private AssembledObjectResult assembleS3MultipartObject(String key, String uploadId, List<CompletedPartInfo> parts) {
         List<CompletedPart> sdkParts = parts.stream()
                 .sorted(Comparator.comparingInt(CompletedPartInfo::partNumber))
                 .map(p -> CompletedPart.builder()
@@ -451,7 +605,7 @@ public class S3Service {
                         .build())
                 .toList();
 
-        CompleteMultipartUploadResponse completeResp;
+        CompleteMultipartUploadResponse completeResp = null;
         try {
             completeResp = s3Client.completeMultipartUpload(CompleteMultipartUploadRequest.builder()
                     .bucket(bucketName)
@@ -459,48 +613,86 @@ public class S3Service {
                     .uploadId(uploadId)
                     .multipartUpload(CompletedMultipartUpload.builder().parts(sdkParts).build())
                     .build());
+        } catch (S3Exception e) {
+            String code = e.awsErrorDetails() != null ? e.awsErrorDetails().errorCode() : null;
+            if (e.statusCode() == 404 && "NoSuchUpload".equalsIgnoreCase(code)) {
+                Optional<ObjectInspectionResult> alreadyCompleted = inspectObjectMetadata(key);
+                if (alreadyCompleted.isPresent()) {
+                    ObjectInspectionResult info = alreadyCompleted.get();
+                    return new AssembledObjectResult(info.versionId(), info.eTag(), info.sizeBytes());
+                }
+            }
+            throw translateS3Exception("complete multipart upload", e);
         } catch (SdkException e) {
             throw translateS3Exception("complete multipart upload", e);
         }
 
-        try {
-            HeadObjectResponse head = s3Client.headObject(HeadObjectRequest.builder()
-                    .bucket(bucketName)
-                    .key(key)
-                    .build());
+        Optional<ObjectInspectionResult> head = inspectObjectMetadata(key);
+        String eTag = completeResp.eTag() != null
+                ? normalizeQuotedEtag(completeResp.eTag())
+                : head.map(ObjectInspectionResult::eTag).orElse(null);
+        String versionId = completeResp.versionId() != null
+                ? completeResp.versionId()
+                : head.map(ObjectInspectionResult::versionId)
+                    .orElse(eTag != null ? sanitizeEtag(eTag) : null);
+        long sizeBytes = head.map(ObjectInspectionResult::sizeBytes).orElse(-1L);
+        return new AssembledObjectResult(versionId, eTag, sizeBytes);
+    }
 
-            long actualSize = head.contentLength() != null ? head.contentLength() : -1L;
-            if (actualSize != expectedSize) {
+    private CompletedMultipartResult completeS3MultipartUpload(String key,
+                                                               String uploadId,
+                                                               long expectedSize,
+                                                               List<CompletedPartInfo> parts,
+                                                               String expectedChecksum) {
+        AssembledObjectResult assembled = assembleS3MultipartObject(key, uploadId, parts);
+        ObjectInspectionResult head = inspectObjectMetadata(key)
+                .orElse(new ObjectInspectionResult(
+                        key, assembled.sizeBytes(), assembled.eTag(), assembled.versionId(), null, true, null, null));
+        return verifyS3ObjectMetadataAndChecksum(key, expectedSize, expectedChecksum, head, true);
+    }
+
+    private CompletedMultipartResult verifyS3ObjectMetadataAndChecksum(String key,
+                                                                       long expectedSize,
+                                                                       String expectedChecksum,
+                                                                       ObjectInspectionResult head,
+                                                                       boolean deleteOnIntegrityMismatch) {
+        long actualSize = head.sizeBytes();
+        if (actualSize != expectedSize) {
+            if (deleteOnIntegrityMismatch) {
                 safeDeleteS3Object(key);
-                throw new InvalidRequestException(
-                        "Uploaded object size (" + actualSize + " bytes) does not match declared size (" + expectedSize + " bytes).");
             }
+            throw new InvalidRequestException(
+                    "Uploaded object size (" + actualSize + " bytes) does not match declared size (" + expectedSize + " bytes).");
+        }
 
-            String actualChecksum;
-            try (InputStream s3Stream = s3Client.getObject(GetObjectRequest.builder().bucket(bucketName).key(key).build())) {
-                actualChecksum = FileUtils.sha256Hex(s3Stream);
-            }
-
-            if (expectedChecksum != null && !expectedChecksum.isBlank()
-                    && !actualChecksum.equalsIgnoreCase(expectedChecksum.trim())) {
-                safeDeleteS3Object(key);
-                throw new InvalidRequestException("Uploaded object SHA-256 checksum does not match expected checksum.");
-            }
-
-            String versionId = completeResp.versionId() != null
-                    ? completeResp.versionId()
-                    : (head.versionId() != null ? head.versionId() : sanitizeEtag(completeResp.eTag()));
-
-            return new CompletedMultipartResult(versionId, actualSize, actualChecksum);
-        } catch (InvalidRequestException e) {
-            throw e;
+        String actualChecksum;
+        try (InputStream s3Stream = s3Client.getObject(GetObjectRequest.builder().bucket(bucketName).key(key).build())) {
+            actualChecksum = FileUtils.sha256Hex(s3Stream);
         } catch (SdkException e) {
-            safeDeleteS3Object(key);
+            // Do NOT delete the completed S3 object on transient read failures; preserve for recovery.
             throw translateS3Exception("verify completed multipart object", e);
         } catch (IOException e) {
-            safeDeleteS3Object(key);
+            // Do NOT delete the completed S3 object on stream interruption; preserve for recovery.
             throw new StorageException("Could not verify completed AWS S3 object integrity.", e);
         }
+
+        if (expectedChecksum != null && !expectedChecksum.isBlank()
+                && !actualChecksum.equalsIgnoreCase(expectedChecksum.trim())) {
+            if (deleteOnIntegrityMismatch) {
+                safeDeleteS3Object(key);
+            }
+            throw new InvalidRequestException("Uploaded object SHA-256 checksum does not match expected checksum.");
+        }
+
+        String versionId = head.versionId() != null
+                ? head.versionId()
+                : (head.eTag() != null ? sanitizeEtag(head.eTag()) : null);
+        return new CompletedMultipartResult(versionId, head.eTag(), actualSize, actualChecksum);
+    }
+
+    private String normalizeQuotedEtag(String raw) {
+        String clean = sanitizeEtag(raw);
+        return clean.isEmpty() ? null : "\"" + clean + "\"";
     }
 
     private StorageException translateS3Exception(String operation, SdkException e) {

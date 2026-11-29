@@ -36,6 +36,7 @@ filesphere-storage/
 error.txt
 
 # Local database files
+data/
 *.db
 *.sqlite
 *.backup

@@ -7,8 +7,13 @@ import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MvcResult;
 
-import com.filesphere.entity.User;
+import com.filesphere.entity.*;
+import com.filesphere.repository.*;
+import com.filesphere.service.FinalizationRecoveryScheduler;
 import com.filesphere.service.S3Service;
+import org.springframework.beans.factory.annotation.Autowired;
+import java.time.Instant;
+import java.time.LocalDateTime;
 import com.filesphere.util.FileUtils;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
@@ -38,6 +43,11 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * sharing, versions, and cross-user isolation. S3 is mocked.
  */
 class FileApiIntegrationTest extends AbstractIntegrationTest {
+
+    @Autowired private MultipartUploadSessionRepository sessionRepository;
+    @Autowired private FileVersionRepository fileVersionRepository;
+    @Autowired private ActivityLogRepository activityLogRepository;
+    @Autowired private FinalizationRecoveryScheduler recoveryScheduler;
 
     @BeforeEach
     void stubS3() {
@@ -1245,5 +1255,244 @@ class FileApiIntegrationTest extends AbstractIntegrationTest {
                                 "contentType", "video/mp4",
                                 "size", sixtyMb))))
                 .andExpect(status().isCreated());
+    }
+
+    @Test
+    void phase4e_asyncFinalizeAndNavigationPolling_createsFileVersionActivityAndUpdatesDashboard() throws Exception {
+        TestUser alice = registerUser("Alice");
+        long totalSize = 18L * 1024 * 1024;
+        String payloadSha = FileUtils.sha256Hex("async-finalize-movie".getBytes(StandardCharsets.UTF_8));
+        when(s3Service.initiateMultipartUpload(anyString(), anyString())).thenReturn("up-async-1");
+        when(s3Service.generatePresignedPartUploadUrl(anyString(), anyString(), org.mockito.ArgumentMatchers.anyInt(), any()))
+                .thenReturn("https://filesphere-test.s3.amazonaws.com/presigned");
+
+        MvcResult initRes = mvc.perform(post("/api/files/multipart/init")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "filename", "nav-surviving-movie.mkv",
+                                "contentType", "video/x-matroska",
+                                "size", totalSize))))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String sessionId = JsonPath.read(initRes.getResponse().getContentAsString(), "$.sessionId");
+        String objectKey = JsonPath.read(initRes.getResponse().getContentAsString(), "$.objectKey");
+
+        when(s3Service.listUploadedParts(objectKey, "up-async-1")).thenReturn(List.of(
+                new S3Service.UploadedPartInfo(1, "\"e1\"", 16L * 1024 * 1024),
+                new S3Service.UploadedPartInfo(2, "\"e2\"", 2L * 1024 * 1024)));
+        when(s3Service.completeMultipartUpload(
+                org.mockito.ArgumentMatchers.eq(objectKey),
+                org.mockito.ArgumentMatchers.eq("up-async-1"),
+                org.mockito.ArgumentMatchers.eq(totalSize),
+                org.mockito.ArgumentMatchers.anyList(),
+                any()))
+                .thenAnswer(inv -> {
+                    Thread.sleep(200);
+                    return new S3Service.CompletedMultipartResult("ver-async-1", "\"etag-async\"", totalSize, payloadSha);
+                });
+
+        // Browser initiates async finalization and simulates immediate page navigation (never waiting for /complete response)
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/finalize")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(result -> {
+                    int st = result.getResponse().getStatus();
+                    org.junit.jupiter.api.Assertions.assertTrue(st == 202 || st == 200);
+                });
+
+        // New page polls status API until backend persistence commits COMPLETED + completedFileId
+        Long completedFileId = null;
+        for (int i = 0; i < 40; i++) {
+            MvcResult stRes = mvc.perform(get("/api/files/multipart/" + sessionId)
+                            .header("Authorization", alice.bearer()))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            String status = JsonPath.read(stRes.getResponse().getContentAsString(), "$.status");
+            if ("COMPLETED".equals(status)) {
+                completedFileId = ((Number) JsonPath.read(stRes.getResponse().getContentAsString(), "$.completedFileId")).longValue();
+                break;
+            }
+            Thread.sleep(100);
+        }
+        org.junit.jupiter.api.Assertions.assertNotNull(completedFileId, "Async finalization should complete cleanly in background");
+
+        // Database is authoritative source: My Files, Dashboard stats, FileVersion, and Activity reflect completed file
+        mvc.perform(get("/api/files").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)))
+                .andExpect(jsonPath("$[0].id").value(completedFileId))
+                .andExpect(jsonPath("$[0].checksum").value(payloadSha));
+
+        mvc.perform(get("/api/dashboard").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalFiles").value(1))
+                .andExpect(jsonPath("$.storageUsedBytes").value(totalSize));
+
+        mvc.perform(get("/api/activity").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].action").value("UPLOAD"))
+                .andExpect(jsonPath("$[0].description", containsString("nav-surviving-movie.mkv")));
+
+        org.junit.jupiter.api.Assertions.assertEquals(1,
+                fileVersionRepository.findByFileIdOrderByVersionNumberDesc(completedFileId).size());
+        org.junit.jupiter.api.Assertions.assertEquals(0L,
+                sessionRepository.sumActiveReservedBytesByOwner(alice.id(), LocalDateTime.now()));
+    }
+
+    @Test
+    void phase4e_lostResponseOrDbFailureAfterS3Complete_recoversCleanlyViaSchedulerWithoutDuplicatesAndReleasesQuotaOnce() throws Exception {
+        TestUser alice = registerUser("Alice");
+        long totalSize = 18L * 1024 * 1024;
+        String payloadSha = FileUtils.sha256Hex("post-s3-db-recovery".getBytes(StandardCharsets.UTF_8));
+        when(s3Service.initiateMultipartUpload(anyString(), anyString())).thenReturn("up-crash-rec");
+
+        MvcResult initRes = mvc.perform(post("/api/files/multipart/init")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "filename", "crash-after-s3.mkv",
+                                "contentType", "video/x-matroska",
+                                "size", totalSize))))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String sessionId = JsonPath.read(initRes.getResponse().getContentAsString(), "$.sessionId");
+        String objectKey = JsonPath.read(initRes.getResponse().getContentAsString(), "$.objectKey");
+
+        when(s3Service.listUploadedParts(objectKey, "up-crash-rec")).thenReturn(List.of(
+                new S3Service.UploadedPartInfo(1, "\"c1\"", 16L * 1024 * 1024),
+                new S3Service.UploadedPartInfo(2, "\"c2\"", 2L * 1024 * 1024)));
+
+        // Simulate transient failure right after S3 completes (first verification/save attempt)
+        when(s3Service.completeMultipartUpload(
+                org.mockito.ArgumentMatchers.eq(objectKey),
+                org.mockito.ArgumentMatchers.eq("up-crash-rec"),
+                org.mockito.ArgumentMatchers.eq(totalSize),
+                org.mockito.ArgumentMatchers.anyList(),
+                any()))
+                .thenThrow(new com.filesphere.exception.StorageException("Simulated transient glitch during verify read"));
+
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/complete")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isBadGateway());
+
+        MultipartUploadSession retryable = sessionRepository.findBySessionIdAndOwnerId(sessionId, alice.id()).orElseThrow();
+        org.junit.jupiter.api.Assertions.assertEquals(MultipartUploadStatus.FAILED_RETRYABLE, retryable.getStatus());
+        org.junit.jupiter.api.Assertions.assertTrue(retryable.isReservedBytesActive());
+
+        // Now S3 already assembled object (completed S3 object exists via HeadObject); client lost HTTP response
+        retryable.setStatus(MultipartUploadStatus.COMPLETING);
+        retryable.setFinalizationStartedAt(LocalDateTime.now().minusMinutes(5));
+        sessionRepository.saveAndFlush(retryable);
+
+        when(s3Service.inspectObjectMetadata(objectKey)).thenReturn(java.util.Optional.of(
+                new S3Service.ObjectInspectionResult(objectKey, totalSize, "\"etag-crash\"", "ver-crash", "video/x-matroska", true, Instant.now(), "AES256")));
+        when(s3Service.verifyCompletedMultipartObject(objectKey, totalSize, null, false))
+                .thenReturn(new S3Service.CompletedMultipartResult("ver-crash", "\"etag-crash\"", totalSize, payloadSha));
+
+        // Scheduled recovery runs!
+        recoveryScheduler.recoverInterruptedFinalizations();
+
+        com.filesphere.entity.File savedFile = fileRepository.findByS3Key(objectKey).orElseThrow();
+        MultipartUploadSession recovered = sessionRepository.findBySessionIdAndOwnerId(sessionId, alice.id()).orElseThrow();
+        org.junit.jupiter.api.Assertions.assertEquals(MultipartUploadStatus.COMPLETED, recovered.getStatus());
+        org.junit.jupiter.api.Assertions.assertEquals(savedFile.getId(), recovered.getCompletedFileId());
+        org.junit.jupiter.api.Assertions.assertFalse(recovered.isReservedBytesActive());
+        org.junit.jupiter.api.Assertions.assertEquals(0L,
+                sessionRepository.sumActiveReservedBytesByOwner(alice.id(), LocalDateTime.now()));
+
+        // Re-running completion + scheduler again produces ZERO duplicate Files, FileVersions, or ActivityLogs!
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/complete")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.id").value(savedFile.getId()));
+        recoveryScheduler.recoverInterruptedFinalizations();
+
+        org.junit.jupiter.api.Assertions.assertEquals(1,
+                fileRepository.findByOwnerIdAndDeletedFalse(alice.id()).size());
+        org.junit.jupiter.api.Assertions.assertEquals(1,
+                fileVersionRepository.findByFileIdOrderByVersionNumberDesc(savedFile.getId()).size());
+        long uploadLogs = activityLogRepository.findByUserIdOrderByCreatedAtDesc(
+                        alice.id(), org.springframework.data.domain.PageRequest.of(0, 20))
+                .stream().filter(a -> a.getAction() == ActivityAction.UPLOAD).count();
+        org.junit.jupiter.api.Assertions.assertEquals(1L, uploadLogs);
+        verify(s3Service, org.mockito.Mockito.never()).deleteObject(objectKey);
+    }
+
+    @Test
+    void phase4e_concurrentFinalizationCalls_neverDuplicateFileOrVersionRecords() throws Exception {
+        TestUser alice = registerUser("Alice");
+        long totalSize = 18L * 1024 * 1024;
+        String payloadSha = FileUtils.sha256Hex("concurrent-complete-movie".getBytes(StandardCharsets.UTF_8));
+        when(s3Service.initiateMultipartUpload(anyString(), anyString())).thenReturn("up-conc-fin");
+
+        MvcResult initRes = mvc.perform(post("/api/files/multipart/init")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "filename", "concurrent-final.mp4",
+                                "contentType", "video/mp4",
+                                "size", totalSize))))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String sessionId = JsonPath.read(initRes.getResponse().getContentAsString(), "$.sessionId");
+        String objectKey = JsonPath.read(initRes.getResponse().getContentAsString(), "$.objectKey");
+
+        when(s3Service.listUploadedParts(objectKey, "up-conc-fin")).thenReturn(List.of(
+                new S3Service.UploadedPartInfo(1, "\"k1\"", 16L * 1024 * 1024),
+                new S3Service.UploadedPartInfo(2, "\"k2\"", 2L * 1024 * 1024)));
+        when(s3Service.completeMultipartUpload(
+                org.mockito.ArgumentMatchers.eq(objectKey),
+                org.mockito.ArgumentMatchers.eq("up-conc-fin"),
+                org.mockito.ArgumentMatchers.eq(totalSize),
+                org.mockito.ArgumentMatchers.anyList(),
+                any()))
+                .thenReturn(new S3Service.CompletedMultipartResult("ver-conc", "\"etag-conc\"", totalSize, payloadSha));
+
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        CountDownLatch ready = new CountDownLatch(4);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Callable<Long>> tasks = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            tasks.add(() -> {
+                ready.countDown();
+                start.await();
+                MvcResult res = mvc.perform(post("/api/files/multipart/" + sessionId + "/complete")
+                                .header("Authorization", alice.bearer())
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("{}"))
+                        .andExpect(status().isCreated())
+                        .andReturn();
+                return ((Number) JsonPath.read(res.getResponse().getContentAsString(), "$.id")).longValue();
+            });
+        }
+        List<Future<Long>> futures = new ArrayList<>();
+        for (Callable<Long> t : tasks) {
+            futures.add(pool.submit(t));
+        }
+        ready.await();
+        start.countDown();
+
+        List<Long> returnedIds = new ArrayList<>();
+        for (Future<Long> f : futures) {
+            returnedIds.add(f.get());
+        }
+        pool.shutdown();
+
+        long firstId = returnedIds.get(0);
+        for (Long id : returnedIds) {
+            org.junit.jupiter.api.Assertions.assertEquals(firstId, id);
+        }
+        org.junit.jupiter.api.Assertions.assertEquals(1, fileRepository.findByOwnerIdAndDeletedFalse(alice.id()).size());
+        org.junit.jupiter.api.Assertions.assertEquals(1, fileVersionRepository.findByFileIdOrderByVersionNumberDesc(firstId).size());
+        org.junit.jupiter.api.Assertions.assertEquals(1L,
+                activityLogRepository.findByUserIdOrderByCreatedAtDesc(
+                        alice.id(), org.springframework.data.domain.PageRequest.of(0, 20))
+                        .stream().filter(a -> a.getAction() == ActivityAction.UPLOAD).count());
     }
 }

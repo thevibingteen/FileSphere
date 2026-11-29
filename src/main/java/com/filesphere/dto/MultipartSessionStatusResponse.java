@@ -25,6 +25,10 @@ public class MultipartSessionStatusResponse {
     private long partSizeBytes;
     private int totalParts;
     private MultipartUploadStatus status;
+    private String finalizationPhase;
+    private LocalDateTime finalizationStartedAt;
+    private int finalizationAttempts;
+    private String lastError;
     private Long completedFileId;
     private long uploadedBytes;
     private List<CompletedPartSummary> completedParts;
@@ -54,6 +58,37 @@ public class MultipartSessionStatusResponse {
                                           LocalDateTime createdAt,
                                           LocalDateTime lastActivityAt,
                                           LocalDateTime expiresAt) {
+        this(sessionId, uploadId, objectKey, uploadMode, storageProvider, targetFileId, folderId,
+                filename, contentType, declaredSize, fileLastModified, partSizeBytes, totalParts,
+                status, null, null, 0, null, completedFileId, uploadedBytes,
+                completedParts, missingPartNumbers, createdAt, lastActivityAt, expiresAt);
+    }
+
+    public MultipartSessionStatusResponse(String sessionId,
+                                          String uploadId,
+                                          String objectKey,
+                                          String uploadMode,
+                                          String storageProvider,
+                                          Long targetFileId,
+                                          Long folderId,
+                                          String filename,
+                                          String contentType,
+                                          long declaredSize,
+                                          Long fileLastModified,
+                                          long partSizeBytes,
+                                          int totalParts,
+                                          MultipartUploadStatus status,
+                                          String finalizationPhase,
+                                          LocalDateTime finalizationStartedAt,
+                                          int finalizationAttempts,
+                                          String lastError,
+                                          Long completedFileId,
+                                          long uploadedBytes,
+                                          List<CompletedPartSummary> completedParts,
+                                          List<Integer> missingPartNumbers,
+                                          LocalDateTime createdAt,
+                                          LocalDateTime lastActivityAt,
+                                          LocalDateTime expiresAt) {
         this.sessionId = sessionId;
         this.uploadId = uploadId;
         this.objectKey = objectKey;
@@ -68,6 +103,10 @@ public class MultipartSessionStatusResponse {
         this.partSizeBytes = partSizeBytes;
         this.totalParts = totalParts;
         this.status = status;
+        this.finalizationPhase = finalizationPhase;
+        this.finalizationStartedAt = finalizationStartedAt;
+        this.finalizationAttempts = finalizationAttempts;
+        this.lastError = lastError;
         this.completedFileId = completedFileId;
         this.uploadedBytes = uploadedBytes;
         this.completedParts = completedParts;
@@ -91,6 +130,10 @@ public class MultipartSessionStatusResponse {
     public long getPartSizeBytes() { return partSizeBytes; }
     public int getTotalParts() { return totalParts; }
     public MultipartUploadStatus getStatus() { return status; }
+    public String getFinalizationPhase() { return finalizationPhase; }
+    public LocalDateTime getFinalizationStartedAt() { return finalizationStartedAt; }
+    public int getFinalizationAttempts() { return finalizationAttempts; }
+    public String getLastError() { return lastError; }
     public Long getCompletedFileId() { return completedFileId; }
     public long getUploadedBytes() { return uploadedBytes; }
     public List<CompletedPartSummary> getCompletedParts() { return completedParts; }

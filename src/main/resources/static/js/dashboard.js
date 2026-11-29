@@ -62,3 +62,11 @@ async function loadDashboard() {
 }
 
 loadDashboard();
+
+if (window.FileSphereUploadManager) {
+    window.FileSphereUploadManager.subscribe((eventType) => {
+        if (eventType === 'completed') {
+            loadDashboard();
+        }
+    });
+}

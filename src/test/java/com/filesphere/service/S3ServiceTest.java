@@ -372,4 +372,55 @@ class S3ServiceTest {
         assertEquals(2, recovered.get(1).partNumber());
         assertEquals(r2.eTag(), recovered.get(1).eTag());
     }
+
+    @Test
+    void s3CompleteMultipart_noSuchUploadReconcilesExistingObject_andTransientStreamErrorRetainsS3Object() throws Exception {
+        S3Service service = createS3Service("");
+        byte[] payload = "RECOVERED-MOVIE-STREAM".getBytes(StandardCharsets.UTF_8);
+        String expectedSha = FileUtils.sha256Hex(payload);
+
+        AwsServiceException gone = S3Exception.builder()
+                .statusCode(404)
+                .awsErrorDetails(AwsErrorDetails.builder().errorCode("NoSuchUpload").errorMessage("gone").build())
+                .build();
+        when(s3Client.completeMultipartUpload(any(CompleteMultipartUploadRequest.class))).thenThrow(gone);
+        when(s3Client.headObject(any(HeadObjectRequest.class)))
+                .thenReturn(HeadObjectResponse.builder()
+                        .contentLength((long) payload.length)
+                        .eTag("\"etag-done-1\"")
+                        .versionId("ver-done-1")
+                        .serverSideEncryption(ServerSideEncryption.AES256)
+                        .metadata(java.util.Map.of("filesphere-managed", "true"))
+                        .build());
+        when(s3Client.getObject(any(GetObjectRequest.class)))
+                .thenReturn(new ResponseInputStream<>(
+                        GetObjectResponse.builder().build(),
+                        AbortableInputStream.create(new ByteArrayInputStream(payload))));
+
+        S3Service.CompletedMultipartResult reconciled = service.completeMultipartUpload(
+                "users/1/recovered.mkv",
+                "up-already-completed",
+                payload.length,
+                List.of(new S3Service.CompletedPartInfo(1, "\"e1\"")),
+                expectedSha);
+        assertEquals(expectedSha, reconciled.checksum());
+        assertEquals(payload.length, reconciled.sizeBytes());
+        verify(s3Client, never()).deleteObject(any(DeleteObjectRequest.class));
+
+        // Transient stream read failure MUST NOT delete completed S3 object!
+        InputStream failingStream = new InputStream() {
+            @Override
+            public int read() throws java.io.IOException {
+                throw new java.io.IOException("Simulated transient S3 stream reset");
+            }
+        };
+        when(s3Client.getObject(any(GetObjectRequest.class)))
+                .thenReturn(new ResponseInputStream<>(
+                        GetObjectResponse.builder().build(),
+                        AbortableInputStream.create(failingStream)));
+
+        assertThrows(StorageException.class, () -> service.verifyCompletedMultipartObject(
+                "users/1/recovered.mkv", payload.length, expectedSha, false));
+        verify(s3Client, never()).deleteObject(any(DeleteObjectRequest.class));
+    }
 }

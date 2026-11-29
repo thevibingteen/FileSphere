@@ -9,6 +9,7 @@ public enum MultipartUploadStatus {
     PAUSED,
     COMPLETING,
     COMPLETED,
+    FAILED_RETRYABLE,
     ABORTED,
     EXPIRED,
     FAILED

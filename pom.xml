@@ -111,11 +111,11 @@
             <scope>test</scope>
         </dependency>
 
-        <!-- In-memory database used ONLY by automated tests (never in production) -->
+        <!-- H2: in-memory for automated tests and file-backed for explicit local-demo profile ONLY -->
         <dependency>
             <groupId>com.h2database</groupId>
             <artifactId>h2</artifactId>
-            <scope>test</scope>
+            <scope>runtime</scope>
         </dependency>
     </dependencies>
 

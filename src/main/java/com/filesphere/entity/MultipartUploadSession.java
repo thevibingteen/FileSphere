@@ -67,7 +67,7 @@ public class MultipartUploadSession {
     private Integer totalParts;
 
     @Enumerated(EnumType.STRING)
-    @Column(nullable = false, length = 20)
+    @Column(nullable = false, length = 32)
     private MultipartUploadStatus status = MultipartUploadStatus.INITIATED;
 
     @Column(name = "reserved_bytes_active", nullable = false)
@@ -85,6 +85,33 @@ public class MultipartUploadSession {
 
     @Column(name = "last_activity_at")
     private LocalDateTime lastActivityAt;
+
+    @Column(name = "finalization_key", unique = true, length = 64)
+    private String finalizationKey;
+
+    @Column(name = "finalization_phase", length = 40)
+    private String finalizationPhase;
+
+    @Column(name = "finalization_started_at")
+    private LocalDateTime finalizationStartedAt;
+
+    @Column(name = "finalization_attempts", nullable = false)
+    private int finalizationAttempts = 0;
+
+    @Column(name = "last_error", length = 500)
+    private String lastError;
+
+    @Column(name = "finalized_size")
+    private Long finalizedSize;
+
+    @Column(name = "finalized_checksum", length = 64)
+    private String finalizedChecksum;
+
+    @Column(name = "finalized_etag", length = 128)
+    private String finalizedEtag;
+
+    @Column(name = "finalized_version_id", length = 255)
+    private String finalizedVersionId;
 
     @Column(name = "completed_file_id")
     private Long completedFileId;
@@ -262,5 +289,77 @@ public class MultipartUploadSession {
 
     public void setCompletedFileId(Long completedFileId) {
         this.completedFileId = completedFileId;
+    }
+
+    public String getFinalizationKey() {
+        return finalizationKey;
+    }
+
+    public void setFinalizationKey(String finalizationKey) {
+        this.finalizationKey = finalizationKey;
+    }
+
+    public String getFinalizationPhase() {
+        return finalizationPhase;
+    }
+
+    public void setFinalizationPhase(String finalizationPhase) {
+        this.finalizationPhase = finalizationPhase;
+    }
+
+    public LocalDateTime getFinalizationStartedAt() {
+        return finalizationStartedAt;
+    }
+
+    public void setFinalizationStartedAt(LocalDateTime finalizationStartedAt) {
+        this.finalizationStartedAt = finalizationStartedAt;
+    }
+
+    public int getFinalizationAttempts() {
+        return finalizationAttempts;
+    }
+
+    public void setFinalizationAttempts(int finalizationAttempts) {
+        this.finalizationAttempts = finalizationAttempts;
+    }
+
+    public String getLastError() {
+        return lastError;
+    }
+
+    public void setLastError(String lastError) {
+        this.lastError = lastError;
+    }
+
+    public Long getFinalizedSize() {
+        return finalizedSize;
+    }
+
+    public void setFinalizedSize(Long finalizedSize) {
+        this.finalizedSize = finalizedSize;
+    }
+
+    public String getFinalizedChecksum() {
+        return finalizedChecksum;
+    }
+
+    public void setFinalizedChecksum(String finalizedChecksum) {
+        this.finalizedChecksum = finalizedChecksum;
+    }
+
+    public String getFinalizedEtag() {
+        return finalizedEtag;
+    }
+
+    public void setFinalizedEtag(String finalizedEtag) {
+        this.finalizedEtag = finalizedEtag;
+    }
+
+    public String getFinalizedVersionId() {
+        return finalizedVersionId;
+    }
+
+    public void setFinalizedVersionId(String finalizedVersionId) {
+        this.finalizedVersionId = finalizedVersionId;
     }
 }

@@ -230,7 +230,7 @@ class MultipartUploadServiceTest {
     }
 
     @Test
-    void completeUpload_cleansUpStorageAndReleasesQuotaOnStorageOrMetadataFailure() {
+    void completeUpload_retainsCompletedS3ObjectAndQuotaOnTransientStorageOrDatabaseFailure() {
         MultipartUploadSession session = new MultipartUploadSession();
         session.setId(11L);
         session.setSessionId("sess-fail");
@@ -241,6 +241,7 @@ class MultipartUploadServiceTest {
         session.setOriginalName("fail.mkv");
         session.setContentType("video/x-matroska");
         session.setDeclaredSize(1024L);
+        session.setPartSizeBytes(1024L);
         session.setTotalParts(1);
         session.setStatus(MultipartUploadStatus.IN_PROGRESS);
         session.setReservedBytesActive(true);
@@ -254,31 +255,41 @@ class MultipartUploadServiceTest {
 
         when(sessionRepository.findBySessionIdAndOwnerId("sess-fail", 1L)).thenReturn(Optional.of(session));
         when(sessionRepository.findBySessionIdAndOwnerIdForUpdate("sess-fail", 1L)).thenReturn(Optional.of(session));
+        when(sessionRepository.findByIdForUpdate(11L)).thenReturn(Optional.of(session));
         when(sessionRepository.findById(11L)).thenReturn(Optional.of(session));
 
-        // 1. Storage failure -> aborts multipart and marks FAILED
+        // 1. Transient storage failure -> marks FAILED_RETRYABLE, keeps quota reserved & never deletes completed object
         when(s3Service.completeMultipartUpload(anyString(), anyString(), anyLong(), anyList(), any()))
-                .thenThrow(new StorageException("S3 down"));
+                .thenThrow(new StorageException("S3 temporarily unreachable"));
 
         assertThrows(StorageException.class, () -> service.completeUpload("sess-fail", 1L, req));
-        assertEquals(MultipartUploadStatus.FAILED, session.getStatus());
-        assertFalse(session.isReservedBytesActive());
-        verify(s3Service).abortMultipartUpload("users/1/fail.mkv", "up-fail");
+        assertEquals(MultipartUploadStatus.FAILED_RETRYABLE, session.getStatus());
+        assertEquals("RETRY_PENDING", session.getFinalizationPhase());
+        assertTrue(session.isReservedBytesActive());
+        assertNotNull(session.getFinalizationKey());
+        assertNotNull(session.getFinalizationStartedAt());
+        verify(s3Service, never()).deleteObject(anyString());
+        verify(s3Service, never()).abortMultipartUpload(anyString(), anyString());
 
-        // 2. DB failure after S3 complete -> deletes completed S3 object and marks FAILED
+        // 2. DB failure after S3 complete -> retains completed S3 object & cached checksum, marks FAILED_RETRYABLE
         session.setStatus(MultipartUploadStatus.IN_PROGRESS);
+        session.setFinalizedChecksum(null);
+        session.setFinalizedSize(null);
         session.setReservedBytesActive(true);
         String sha = FileUtils.sha256Hex("abc".getBytes(StandardCharsets.UTF_8));
-        doReturn(new S3Service.CompletedMultipartResult("ver-1", 1024L, sha))
+        doReturn(new S3Service.CompletedMultipartResult("ver-1", "\"final-etag\"", 1024L, sha))
                 .when(s3Service).completeMultipartUpload(anyString(), anyString(), anyLong(), anyList(), any());
         when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(owner));
+        when(fileRepository.findByS3Key("users/1/fail.mkv")).thenReturn(Optional.empty());
         when(fileRepository.findFirstByOwnerIdAndChecksumAndDeletedFalse(1L, sha)).thenReturn(Optional.empty());
         when(fileRepository.saveAndFlush(any(File.class))).thenThrow(new DataIntegrityViolationException("db error"));
 
         assertThrows(DataIntegrityViolationException.class, () -> service.completeUpload("sess-fail", 1L, req));
-        verify(s3Service).deleteObject("users/1/fail.mkv");
-        assertEquals(MultipartUploadStatus.FAILED, session.getStatus());
-        assertFalse(session.isReservedBytesActive());
+        verify(s3Service, never()).deleteObject("users/1/fail.mkv");
+        assertEquals(MultipartUploadStatus.FAILED_RETRYABLE, session.getStatus());
+        assertEquals(sha, session.getFinalizedChecksum());
+        assertEquals(1024L, session.getFinalizedSize());
+        assertTrue(session.isReservedBytesActive());
     }
 
     @Test
@@ -418,6 +429,139 @@ class MultipartUploadServiceTest {
 
         FileResponse idempotent = service.completeUpload("sess-pause", 1L, new MultipartCompleteRequest());
         assertEquals(77L, idempotent.getId());
+        verify(s3Service, never()).completeMultipartUpload(anyString(), anyString(), anyLong(), anyList(), any());
+    }
+
+    @Test
+    void recoverInterruptedFinalizations_recoversCompletingSessionWithCompletedS3ObjectWithoutDuplicatesAndReleasesQuotaOnce() {
+        String key = "users/1/folders/root/movie-recover.mkv";
+        String sha = FileUtils.sha256Hex("movie-bytes".getBytes(StandardCharsets.UTF_8));
+
+        MultipartUploadSession session = new MultipartUploadSession();
+        session.setId(401L);
+        session.setSessionId("sess-rec-401");
+        session.setOwner(owner);
+        session.setQuotaOwner(owner);
+        session.setS3Key(key);
+        session.setS3UploadId("up-401");
+        session.setOriginalName("movie-recover.mkv");
+        session.setContentType("video/x-matroska");
+        session.setDeclaredSize(4096L);
+        session.setPartSizeBytes(2048L);
+        session.setTotalParts(2);
+        session.setStatus(MultipartUploadStatus.COMPLETING);
+        session.setFinalizationKey("fin-key-401");
+        session.setFinalizationStartedAt(LocalDateTime.now().minusMinutes(5));
+        session.setReservedBytesActive(true);
+        session.setExpiresAt(LocalDateTime.now().plusHours(40));
+
+        when(sessionRepository.findSessionsNeedingFinalizationRecovery(any(LocalDateTime.class)))
+                .thenReturn(List.of(session));
+        when(sessionRepository.findBySessionIdAndOwnerId("sess-rec-401", 1L)).thenReturn(Optional.of(session));
+        when(sessionRepository.findBySessionIdAndOwnerIdForUpdate("sess-rec-401", 1L)).thenReturn(Optional.of(session));
+        when(sessionRepository.findByIdForUpdate(401L)).thenReturn(Optional.of(session));
+        when(sessionRepository.findById(401L)).thenReturn(Optional.of(session));
+        when(s3Service.inspectObjectMetadata(key)).thenReturn(Optional.of(
+                new S3Service.ObjectInspectionResult(key, 4096L, "\"e-rec\"", "v-rec", "video/x-matroska", true, java.time.Instant.now(), "AES256")));
+        when(s3Service.verifyCompletedMultipartObject(key, 4096L, null, false))
+                .thenReturn(new S3Service.CompletedMultipartResult("v-rec", "\"e-rec\"", 4096L, sha));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(owner));
+        when(fileRepository.findByS3Key(key)).thenReturn(Optional.empty());
+        when(fileRepository.findFirstByOwnerIdAndChecksumAndDeletedFalse(1L, sha)).thenReturn(Optional.empty());
+        when(fileRepository.saveAndFlush(any(File.class))).thenAnswer(inv -> {
+            File f = inv.getArgument(0);
+            f.setId(888L);
+            return f;
+        });
+        when(fileVersionRepository.saveAndFlush(any(FileVersion.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(sessionRepository.saveAndFlush(any(MultipartUploadSession.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        int recovered = service.recoverInterruptedFinalizations();
+        assertEquals(1, recovered);
+        assertEquals(MultipartUploadStatus.COMPLETED, session.getStatus());
+        assertEquals("COMPLETED", session.getFinalizationPhase());
+        assertEquals(888L, session.getCompletedFileId());
+        assertFalse(session.isReservedBytesActive());
+        verify(s3Service, never()).completeMultipartUpload(anyString(), anyString(), anyLong(), anyList(), any());
+        verify(s3Service, never()).deleteObject(anyString());
+        verify(fileRepository, times(1)).saveAndFlush(any(File.class));
+        verify(fileVersionRepository, times(1)).saveAndFlush(any(FileVersion.class));
+        verify(activityLogService, times(1)).log(eq(owner), eq(ActivityAction.UPLOAD), contains("movie-recover.mkv"));
+    }
+
+    @Test
+    void cleanupExpiredSessions_neverExpiresOrDeletesCompletingFailedRetryableOrCompletedSessions() {
+        MultipartUploadSession completing = new MultipartUploadSession();
+        completing.setId(501L);
+        completing.setStatus(MultipartUploadStatus.COMPLETING);
+        completing.setReservedBytesActive(true);
+        completing.setExpiresAt(LocalDateTime.now().minusHours(5));
+
+        MultipartUploadSession retryable = new MultipartUploadSession();
+        retryable.setId(502L);
+        retryable.setStatus(MultipartUploadStatus.FAILED_RETRYABLE);
+        retryable.setReservedBytesActive(true);
+        retryable.setExpiresAt(LocalDateTime.now().minusHours(5));
+
+        when(sessionRepository.findExpiredActiveSessions(any(LocalDateTime.class))).thenReturn(List.of(completing, retryable));
+        when(sessionRepository.findById(501L)).thenReturn(Optional.of(completing));
+        when(sessionRepository.findById(502L)).thenReturn(Optional.of(retryable));
+
+        int cleaned = service.cleanupExpiredSessions();
+        assertEquals(0, cleaned);
+        verify(s3Service, never()).abortMultipartUpload(anyString(), anyString());
+        verify(s3Service, never()).deleteObject(anyString());
+    }
+
+    @Test
+    void completeUpload_whenFileRowAlreadyExistsForKey_createsMissingVersionAndCompletesWithoutDuplicateFile() {
+        String key = "users/1/folders/root/partial-commit.mkv";
+        String sha = FileUtils.sha256Hex("partial".getBytes(StandardCharsets.UTF_8));
+
+        MultipartUploadSession session = new MultipartUploadSession();
+        session.setId(601L);
+        session.setSessionId("sess-partial-601");
+        session.setOwner(owner);
+        session.setQuotaOwner(owner);
+        session.setS3Key(key);
+        session.setS3UploadId("up-601");
+        session.setOriginalName("partial-commit.mkv");
+        session.setContentType("video/x-matroska");
+        session.setDeclaredSize(2048L);
+        session.setPartSizeBytes(2048L);
+        session.setTotalParts(1);
+        session.setStatus(MultipartUploadStatus.FAILED_RETRYABLE);
+        session.setFinalizedSize(2048L);
+        session.setFinalizedChecksum(sha);
+        session.setFinalizedEtag("\"etag-p\"");
+        session.setFinalizedVersionId("ver-p");
+        session.setReservedBytesActive(true);
+        session.setExpiresAt(LocalDateTime.now().plusHours(48));
+
+        File existingFile = new File();
+        existingFile.setId(909L);
+        existingFile.setOwner(owner);
+        existingFile.setOriginalName("partial-commit.mkv");
+        existingFile.setS3Key(key);
+        existingFile.setSize(2048L);
+        existingFile.setChecksum(sha);
+        existingFile.setCurrentVersion(1);
+
+        when(sessionRepository.findBySessionIdAndOwnerId("sess-partial-601", 1L)).thenReturn(Optional.of(session));
+        when(sessionRepository.findBySessionIdAndOwnerIdForUpdate("sess-partial-601", 1L)).thenReturn(Optional.of(session));
+        when(sessionRepository.findByIdForUpdate(601L)).thenReturn(Optional.of(session));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(owner));
+        when(fileRepository.findByS3Key(key)).thenReturn(Optional.of(existingFile));
+        when(fileVersionRepository.findByFileIdAndS3Key(909L, key)).thenReturn(Optional.empty());
+        when(fileVersionRepository.saveAndFlush(any(FileVersion.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(sessionRepository.saveAndFlush(any(MultipartUploadSession.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        FileResponse recovered = service.completeUpload("sess-partial-601", 1L, new MultipartCompleteRequest());
+        assertEquals(909L, recovered.getId());
+        assertEquals(MultipartUploadStatus.COMPLETED, session.getStatus());
+        assertFalse(session.isReservedBytesActive());
+        verify(fileRepository, never()).saveAndFlush(any(File.class));
+        verify(fileVersionRepository, times(1)).saveAndFlush(any(FileVersion.class));
         verify(s3Service, never()).completeMultipartUpload(anyString(), anyString(), anyLong(), anyList(), any());
     }
 }

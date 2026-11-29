@@ -1,6 +1,7 @@
 package com.filesphere.controller;
 
 import com.filesphere.dto.*;
+import com.filesphere.entity.MultipartUploadStatus;
 import com.filesphere.security.CustomUserDetails;
 import com.filesphere.service.MultipartUploadService;
 import jakarta.servlet.http.HttpServletRequest;
@@ -99,6 +100,19 @@ public class MultipartUploadController {
             @AuthenticationPrincipal CustomUserDetails principal) throws IOException {
         return ResponseEntity.ok(
                 multipartUploadService.uploadLocalPart(sessionId, principal.getId(), partNumber, request.getInputStream()));
+    }
+
+    @PostMapping("/multipart/{sessionId}/finalize")
+    public ResponseEntity<MultipartSessionStatusResponse> finalizeAsync(
+            @PathVariable String sessionId,
+            @Valid @RequestBody(required = false) MultipartCompleteRequest request,
+            @AuthenticationPrincipal CustomUserDetails principal) {
+        MultipartSessionStatusResponse status =
+                multipartUploadService.startAsyncFinalization(sessionId, principal.getId(), request);
+        HttpStatus code = status.getStatus() == MultipartUploadStatus.COMPLETED
+                ? HttpStatus.OK
+                : HttpStatus.ACCEPTED;
+        return ResponseEntity.status(code).body(status);
     }
 
     @PostMapping("/multipart/{sessionId}/complete")

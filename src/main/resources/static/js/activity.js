@@ -73,3 +73,11 @@ nextBtn.addEventListener('click', () => {
 });
 
 loadActivity();
+
+if (window.FileSphereUploadManager) {
+    window.FileSphereUploadManager.subscribe((eventType) => {
+        if (eventType === 'completed') {
+            loadActivity();
+        }
+    });
+}

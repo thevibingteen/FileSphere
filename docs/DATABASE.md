@@ -71,9 +71,12 @@ Tracks direct browser-to-S3 or local chunked uploads before final `File` / `File
 | file_last_modified (nullable) | client file timestamp used to verify exact file identity on resume |
 | expected_checksum (nullable) | optional client SHA-256 hex verified at completion |
 | part_size_bytes, total_parts | calculated chunk geometry |
-| status | `INITIATED`, `IN_PROGRESS`, `PAUSED`, `COMPLETING`, `COMPLETED`, `ABORTED`, `EXPIRED`, `FAILED` |
-| completed_file_id (nullable) | persisted `File` ID returned idempotently if `/complete` is retried |
-| reserved_bytes_active | boolean flag releasing quota once completed/aborted/expired/failed |
+| status | `INITIATED`, `IN_PROGRESS`, `PAUSED`, `COMPLETING`, `COMPLETED`, `FAILED_RETRYABLE`, `ABORTED`, `EXPIRED`, `FAILED` |
+| finalization_key, finalization_phase | unique idempotency key & live stage (`COMPLETING_S3`, `VERIFYING_INTEGRITY`, `SAVING_METADATA`, `RECOVERING`, `RETRY_PENDING`, `COMPLETED`) |
+| finalization_started_at, finalization_attempts, last_error | durable recovery tracking for background `FinalizationRecoveryScheduler` |
+| finalized_size, finalized_checksum, finalized_etag, finalized_version_id | S3-verified metadata persisted before/across Phase C DB recovery retries |
+| completed_file_id (nullable) | persisted `File` ID returned idempotently if `/complete` or `/finalize` is retried |
+| reserved_bytes_active | boolean flag releasing quota exactly once on completion/abort/expiration/failure |
 | created_at, last_activity_at, expires_at, completed_at | sliding 48h inactivity & lifecycle timestamps |
 
 Indexes: `session_id` (unique), `(owner_id, status)`, `(quota_owner_id, status)`, `expires_at`, `s3_key` (unique).
@@ -91,4 +94,5 @@ description (≤500) · created_at. Indexes: user_id, created_at.
 * `checksum` indexed → duplicate check is one fast lookup per upload.
 * Quota enforcement sums retained bytes across non-permanently-deleted files (`files.size` + historical `file_versions.size`) **plus** `multipart_upload_sessions.declared_size` where `reserved_bytes_active = true` under pessimistic owner locks so concurrent uploads cannot exceed `storage_quota_bytes`.
 * Soft-delete flags (`deleted`) allow Trash/restore without touching storage objects.
+* Persistent local demo profile: run with `--spring.profiles.active=local-demo` to store metadata durably across restarts in `./data/filesphere-demo.mv.db` when MySQL is not running (automated tests still use isolated `h2:mem:filesphere_test`).
 * Production note: use Flyway migrations instead of `ddl-auto`.

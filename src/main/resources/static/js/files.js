@@ -706,9 +706,9 @@ function renderManagerSessionInUploadBox(sessionRecord) {
         pct,
         label,
         speed: speedText,
-        pausable: sessionRecord.status !== 'COMPLETING',
+        pausable: sessionRecord.status !== 'COMPLETING' && sessionRecord.status !== 'FAILED_RETRYABLE' && sessionRecord.status !== 'COMPLETED',
         pauseLabel: running ? 'Pause' : 'Resume',
-        cancellable: sessionRecord.status !== 'COMPLETING'
+        cancellable: sessionRecord.status !== 'COMPLETING' && sessionRecord.status !== 'FAILED_RETRYABLE' && sessionRecord.status !== 'COMPLETED'
     });
 }
 

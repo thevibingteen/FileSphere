@@ -23,6 +23,9 @@
     const activeRunners = new Map();      // sessionId -> { paused, cancelled, activeXhrs, session }
     const cachedSessions = new Map();     // sessionId -> merged session record for rendering
     const progressState = new Map();      // sessionId -> { speedBps, etaSeconds, inFlightBytes }
+    const activeMonitors = new Map();     // sessionId -> Promise resolving on terminal backend state
+    const retryFinalizeAt = new Map();    // sessionId -> timestamp ms for next auto-recovery POST /finalize
+    const finalizedClientSessions = new Set(); // client-side idempotency for completion notifications
     const subscribers = new Set();        // listener callbacks
 
     let channel = null;
@@ -575,12 +578,20 @@
                     throw new Error(formatHttpError(resumeResp.status, resumeData, 'Could not resume upload session'));
                 }
 
-                if (resumeData.status === 'COMPLETED') {
-                    await idbDelete(sessionId);
-                    cachedSessions.delete(sessionId);
+                if (resumeData.status === 'COMPLETED' && resumeData.completedFileId != null) {
+                    const completedFile = await finalizeCompletedClientState(resumeData);
+                    return { completed: true, file: completedFile };
+                }
+                if (resumeData.status === 'COMPLETING' || resumeData.status === 'FAILED_RETRYABLE') {
+                    const updated = await applyServerStatusRecord(resumeData, existingLocal.fileHandle || null);
                     renderDock();
-                    notifySubscribers(sessionId, 'completed', null);
-                    return { completed: true };
+                    notifySubscribers(sessionId, 'progress', updated);
+                    if (updated.status === 'FAILED_RETRYABLE') {
+                        await triggerRecoveryFinalizeIfNeeded(updated);
+                    }
+                    activeRunners.delete(sessionId);
+                    const completedFile = await monitorFinalizationStatus(sessionId);
+                    return { completed: true, file: completedFile };
                 }
 
                 const existingIdb = (await idbGet(sessionId)) || cachedSessions.get(sessionId) || {};
@@ -838,35 +849,39 @@
                 }
 
                 record.status = 'COMPLETING';
-                emitProgress('Finalizing and verifying file integrity...');
+                record.finalizationPhase = 'COMPLETING_S3';
+                record.completedParts = completedMap;
+                record.uploadedBytes = record.declaredSize;
+                await idbPut(record);
+                cachedSessions.set(sessionId, record);
+                emitProgress(getFinalizationPhaseLabel(record));
 
-                const completeResp = await fetchJsonWithRetry(
-                    '/api/files/multipart/' + encodeURIComponent(sessionId) + '/complete',
+                const finalizeResp = await fetchJsonWithRetry(
+                    '/api/files/multipart/' + encodeURIComponent(sessionId) + '/finalize',
                     {
                         method: 'POST',
                         body: JSON.stringify({ parts: sortedParts })
                     },
                     runner,
                     record,
-                    'Waiting for connection to finalize...',
-                    'Could not finalize multipart upload'
+                    'Waiting for connection to start finalization...',
+                    'Could not initiate durable upload finalization'
                 );
-                const completeData = completeResp.data || {};
-                if (!completeResp.ok) {
-                    throw new Error(formatHttpError(completeResp.status, completeData, 'Could not finalize multipart upload'));
+                const finalizeData = finalizeResp.data || {};
+                if (!finalizeResp.ok) {
+                    throw new Error(formatHttpError(finalizeResp.status, finalizeData, 'Could not initiate upload finalization'));
                 }
 
-                await idbDelete(sessionId);
-                sessionMemoryFiles.delete(sessionId);
-                cachedSessions.delete(sessionId);
-                progressState.delete(sessionId);
-                postBc({ type: 'completed', sessionId, file: completeData });
-                renderDock();
-                notifySubscribers(sessionId, 'completed', completeData);
-                if (typeof showToast === 'function') {
-                    showToast('Upload complete: ' + completeData.originalName, 'success');
+                await applyServerStatusRecord(finalizeData, record.fileHandle || null);
+                if (finalizeData.status === 'COMPLETED' && finalizeData.completedFileId != null) {
+                    const fileObj = await finalizeCompletedClientState(finalizeData);
+                    return { completed: true, file: fileObj };
                 }
-                return { completed: true, file: completeData };
+
+                // Release local worker runner while keeping finalization durable across navigation.
+                activeRunners.delete(sessionId);
+                const completedFile = await monitorFinalizationStatus(sessionId);
+                return { completed: true, file: completedFile };
             } catch (err) {
                 if (err.isUnload || isPageUnloading) {
                     return { unloaded: true };
@@ -1106,13 +1121,232 @@
         }
     }
 
+    function getFinalizationPhaseLabel(session) {
+        if (!session) return 'Finalizing upload...';
+        if (session.status === 'FAILED_RETRYABLE') {
+            return 'Recovering upload — retrying database finalization...';
+        }
+        switch (session.finalizationPhase) {
+            case 'COMPLETING_S3':
+                return 'Finalizing upload...';
+            case 'VERIFYING_INTEGRITY':
+                return 'Verifying integrity...';
+            case 'SAVING_METADATA':
+                return 'Saving to FileSphere...';
+            case 'RECOVERING':
+                return 'Recovering upload...';
+            default:
+                return 'Finalizing upload...';
+        }
+    }
+
+    async function fetchPersistedFileDetails(completedFileId, fallbackStatus) {
+        if (completedFileId != null) {
+            try {
+                const res = await authFetch('/api/files/' + encodeURIComponent(completedFileId));
+                if (res.ok) {
+                    const data = await res.json().catch(() => null);
+                    if (data && data.id != null) {
+                        return data;
+                    }
+                }
+            } catch (_) {}
+        }
+        return {
+            id: completedFileId,
+            originalName: fallbackStatus ? fallbackStatus.filename : 'Uploaded file',
+            size: fallbackStatus ? fallbackStatus.declaredSize : 0,
+            contentType: fallbackStatus ? fallbackStatus.contentType : null
+        };
+    }
+
+    async function finalizeCompletedClientState(statusObj) {
+        const sid = statusObj.sessionId;
+        if (finalizedClientSessions.has(sid)) {
+            return null;
+        }
+        finalizedClientSessions.add(sid);
+        const completedFile = await fetchPersistedFileDetails(statusObj.completedFileId, statusObj);
+        await idbDelete(sid);
+        sessionMemoryFiles.delete(sid);
+        cachedSessions.delete(sid);
+        progressState.delete(sid);
+        retryFinalizeAt.delete(sid);
+        postBc({ type: 'completed', sessionId: sid, file: completedFile });
+        renderDock();
+        notifySubscribers(sid, 'completed', completedFile);
+        if (typeof showToast === 'function' && completedFile && completedFile.originalName) {
+            showToast('Upload complete: ' + completedFile.originalName, 'success');
+        }
+        return completedFile;
+    }
+
+    async function applyServerStatusRecord(srv, fallbackHandle = null) {
+        const ownerId = getCurrentOwnerId();
+        const existing = cachedSessions.get(srv.sessionId) || (await idbGet(srv.sessionId)) || {};
+        const completedMap = toPartMap(srv.completedParts || []);
+        const isFinalizingState = srv.status === 'COMPLETING' || srv.status === 'FAILED_RETRYABLE';
+        const merged = {
+            sessionId: srv.sessionId,
+            uploadId: srv.uploadId,
+            objectKey: srv.objectKey,
+            uploadMode: srv.uploadMode,
+            targetFileId: srv.targetFileId,
+            folderId: srv.folderId,
+            filename: srv.filename,
+            contentType: srv.contentType,
+            declaredSize: srv.declaredSize,
+            fileLastModified: srv.fileLastModified != null ? srv.fileLastModified : existing.fileLastModified,
+            partSizeBytes: srv.partSizeBytes,
+            totalParts: srv.totalParts,
+            status: srv.status,
+            finalizationPhase: srv.finalizationPhase || existing.finalizationPhase || null,
+            finalizationStartedAt: srv.finalizationStartedAt || existing.finalizationStartedAt || null,
+            finalizationAttempts: srv.finalizationAttempts || existing.finalizationAttempts || 0,
+            lastError: srv.lastError || null,
+            completedFileId: srv.completedFileId || null,
+            completedParts: Object.keys(completedMap).length > 0 ? completedMap : (existing.completedParts || {}),
+            completedCount: Math.max(Object.keys(completedMap).length, existing.completedCount || 0),
+            uploadedBytes: isFinalizingState
+                ? srv.declaredSize
+                : (srv.uploadedBytes != null ? srv.uploadedBytes : sumCompletedMapBytes(completedMap)),
+            fileHandle: existing.fileHandle || fallbackHandle || null,
+            ownerUserId: ownerId,
+            needsFileSelection: false,
+            permissionRequired: false,
+            phaseLabel: isFinalizingState ? getFinalizationPhaseLabel(srv) : null,
+            createdAt: srv.createdAt || existing.createdAt,
+            lastActivityAt: srv.lastActivityAt || existing.lastActivityAt,
+            expiresAt: srv.expiresAt || existing.expiresAt,
+            errorMessage: srv.status === 'FAILED_RETRYABLE'
+                ? null
+                : (srv.lastError || existing.errorMessage || null)
+        };
+
+        const hasFileSource = Boolean(sessionMemoryFiles.get(merged.sessionId) || merged.fileHandle);
+        if (!hasFileSource
+                && merged.status !== 'COMPLETED'
+                && merged.status !== 'COMPLETING'
+                && merged.status !== 'FAILED_RETRYABLE') {
+            merged.needsFileSelection = true;
+        }
+        cachedSessions.set(merged.sessionId, merged);
+        await idbPut(merged);
+        return merged;
+    }
+
+    async function reconcileMissingActiveRecord(oldRec) {
+        const sid = oldRec.sessionId;
+        try {
+            const statusRes = await authFetch('/api/files/multipart/' + encodeURIComponent(sid));
+            if (statusRes.status === 404 || statusRes.status === 410) {
+                await idbDelete(sid);
+                cachedSessions.delete(sid);
+                progressState.delete(sid);
+                return null;
+            }
+            if (!statusRes.ok) {
+                cachedSessions.set(sid, oldRec);
+                return oldRec;
+            }
+            const statusData = await statusRes.json();
+            if (statusData.status === 'COMPLETED' && statusData.completedFileId != null) {
+                await finalizeCompletedClientState(statusData);
+                return null;
+            }
+            if (statusData.status === 'ABORTED' || statusData.status === 'EXPIRED' || statusData.status === 'FAILED') {
+                if (statusData.status === 'FAILED' && statusData.lastError && typeof showToast === 'function') {
+                    showToast('Upload finalization failed: ' + statusData.lastError, 'error');
+                }
+                await idbDelete(sid);
+                cachedSessions.delete(sid);
+                progressState.delete(sid);
+                return null;
+            }
+            return await applyServerStatusRecord(statusData, oldRec.fileHandle || null);
+        } catch (_) {
+            cachedSessions.set(sid, oldRec);
+            return oldRec;
+        }
+    }
+
+    async function triggerRecoveryFinalizeIfNeeded(sessionRecord) {
+        const sid = sessionRecord.sessionId;
+        const now = Date.now();
+        const nextAllowed = retryFinalizeAt.get(sid) || 0;
+        if (now < nextAllowed || isPageUnloading) {
+            return;
+        }
+        retryFinalizeAt.set(sid, now + 5000);
+        try {
+            const res = await authFetch('/api/files/multipart/' + encodeURIComponent(sid) + '/finalize', {
+                method: 'POST',
+                body: JSON.stringify({})
+            });
+            if (res.ok) {
+                const data = await res.json().catch(() => null);
+                if (data && data.status === 'COMPLETED' && data.completedFileId != null) {
+                    await finalizeCompletedClientState(data);
+                } else if (data) {
+                    await applyServerStatusRecord(data);
+                    renderDock();
+                    notifySubscribers(sid, 'progress', cachedSessions.get(sid));
+                }
+            }
+        } catch (_) {}
+    }
+
+    async function monitorFinalizationStatus(sessionId) {
+        if (activeMonitors.has(sessionId)) {
+            return activeMonitors.get(sessionId);
+        }
+        const monitorPromise = (async () => {
+            try {
+                while (!isPageUnloading) {
+                    const res = await authFetch('/api/files/multipart/' + encodeURIComponent(sessionId));
+                    if (res.ok) {
+                        const data = await res.json();
+                        if (data.status === 'COMPLETED' && data.completedFileId != null) {
+                            return await finalizeCompletedClientState(data);
+                        }
+                        if (data.status === 'ABORTED' || data.status === 'EXPIRED' || data.status === 'FAILED') {
+                            await idbDelete(sessionId);
+                            cachedSessions.delete(sessionId);
+                            progressState.delete(sessionId);
+                            renderDock();
+                            throw new Error(data.lastError || ('Upload finalization ended with status ' + data.status));
+                        }
+                        const updated = await applyServerStatusRecord(data);
+                        renderDock();
+                        notifySubscribers(sessionId, 'progress', updated);
+                        if (updated.status === 'FAILED_RETRYABLE') {
+                            await triggerRecoveryFinalizeIfNeeded(updated);
+                        }
+                    } else if (res.status === 404 || res.status === 410) {
+                        await idbDelete(sessionId);
+                        cachedSessions.delete(sessionId);
+                        progressState.delete(sessionId);
+                        renderDock();
+                        throw new Error('Upload session no longer exists.');
+                    }
+                    await waitForOnlineOrDelay(1500);
+                }
+                return { unloaded: true };
+            } finally {
+                activeMonitors.delete(sessionId);
+            }
+        })();
+        activeMonitors.set(sessionId, monitorPromise);
+        return monitorPromise;
+    }
+
     async function refreshFromBackend({ autoResumeActive = false } = {}) {
         if (typeof isLoggedIn === 'function' && !isLoggedIn()) return [];
 
         let serverSessions = [];
         try {
             const res = await authFetch('/api/files/multipart/active');
-            if (!res.ok) return [];
+            if (!res.ok) return Array.from(cachedSessions.values());
             serverSessions = await res.json();
         } catch (_) {
             return Array.from(cachedSessions.values());
@@ -1120,56 +1354,23 @@
 
         const ownerId = getCurrentOwnerId();
         const idbRecords = await idbGetAll();
-        const idbById = new Map(idbRecords.map((r) => [r.sessionId, r]));
         const serverIds = new Set(serverSessions.map((s) => s.sessionId));
 
-        // Purge IDB records that are no longer active on the server for this user
+        // Do NOT blindly purge IDB records that disappeared from /active -- query backend session status first!
         for (const oldRec of idbRecords) {
             if (!serverIds.has(oldRec.sessionId) && (!oldRec.ownerUserId || oldRec.ownerUserId === ownerId)) {
-                await idbDelete(oldRec.sessionId);
-                cachedSessions.delete(oldRec.sessionId);
+                await reconcileMissingActiveRecord(oldRec);
             }
         }
 
         const sessionsToAutoResume = [];
+        const retryRecoverySessions = [];
         for (const srv of serverSessions) {
-            const local = idbById.get(srv.sessionId) || cachedSessions.get(srv.sessionId) || {};
-            const completedMap = toPartMap(srv.completedParts || []);
-            const merged = {
-                sessionId: srv.sessionId,
-                uploadId: srv.uploadId,
-                objectKey: srv.objectKey,
-                uploadMode: srv.uploadMode,
-                targetFileId: srv.targetFileId,
-                folderId: srv.folderId,
-                filename: srv.filename,
-                contentType: srv.contentType,
-                declaredSize: srv.declaredSize,
-                fileLastModified: srv.fileLastModified != null ? srv.fileLastModified : local.fileLastModified,
-                partSizeBytes: srv.partSizeBytes,
-                totalParts: srv.totalParts,
-                status: srv.status,
-                completedParts: completedMap,
-                completedCount: Object.keys(completedMap).length,
-                uploadedBytes: srv.uploadedBytes != null ? srv.uploadedBytes : sumCompletedMapBytes(completedMap),
-                fileHandle: local.fileHandle || null,
-                ownerUserId: ownerId,
-                needsFileSelection: false,
-                permissionRequired: false,
-                createdAt: srv.createdAt || local.createdAt,
-                lastActivityAt: srv.lastActivityAt || local.lastActivityAt,
-                expiresAt: srv.expiresAt || local.expiresAt,
-                errorMessage: local.errorMessage || null
-            };
+            const merged = await applyServerStatusRecord(srv);
 
-            const hasFileSource = Boolean(sessionMemoryFiles.get(merged.sessionId) || merged.fileHandle);
-            if (!hasFileSource && merged.status !== 'COMPLETED') {
-                merged.needsFileSelection = true;
-            }
-            cachedSessions.set(merged.sessionId, merged);
-            await idbPut(merged);
-
-            if (autoResumeActive
+            if (merged.status === 'FAILED_RETRYABLE') {
+                retryRecoverySessions.push(merged);
+            } else if (autoResumeActive
                     && (merged.status === 'INITIATED' || merged.status === 'IN_PROGRESS')
                     && !activeRunners.has(merged.sessionId)) {
                 sessionsToAutoResume.push(merged.sessionId);
@@ -1179,6 +1380,9 @@
         renderDock();
         notifySubscribers(null, 'synced');
 
+        for (const rec of retryRecoverySessions) {
+            triggerRecoveryFinalizeIfNeeded(rec).catch(() => {});
+        }
         for (const sid of sessionsToAutoResume) {
             resumeUpload(sid, { allowPrompt: false }).catch(() => {});
         }
@@ -1186,7 +1390,20 @@
     }
 
     function getStatusBadge(session) {
-        if (session.status === 'COMPLETING') return { text: 'Finalizing', cls: 'teal' };
+        if (session.status === 'COMPLETED') return { text: 'Completed', cls: 'success' };
+        if (session.status === 'FAILED_RETRYABLE') return { text: 'Recovering upload', cls: 'amber' };
+        if (session.status === 'COMPLETING') {
+            if (session.finalizationPhase === 'VERIFYING_INTEGRITY') {
+                return { text: 'Verifying integrity', cls: 'teal' };
+            }
+            if (session.finalizationPhase === 'SAVING_METADATA') {
+                return { text: 'Saving to FileSphere', cls: 'teal' };
+            }
+            if (session.finalizationPhase === 'RECOVERING') {
+                return { text: 'Recovering upload', cls: 'amber' };
+            }
+            return { text: 'Finalizing', cls: 'teal' };
+        }
         if (session.permissionRequired) return { text: 'Permission Needed', cls: 'amber' };
         if (session.needsFileSelection && !sessionMemoryFiles.has(session.sessionId) && !activeRunners.has(session.sessionId)) {
             return { text: 'Resume Ready', cls: 'amber' };
@@ -1239,7 +1456,7 @@
 
             const total = Math.max(1, Number(s.declaredSize) || 1);
             const uploaded = Math.min(total, Math.max(0, Number(s.uploadedBytes) || 0));
-            const pct = s.status === 'COMPLETING' ? 99 : Math.min(99, Math.round((uploaded / total) * 100));
+            const pct = s.status === 'COMPLETED' ? 100 : ((s.status === 'COMPLETING' || s.status === 'FAILED_RETRYABLE') ? 99 : Math.min(99, Math.round((uploaded / total) * 100)));
             const completedParts = s.completedParts ? Object.keys(s.completedParts).length : (s.completedCount || 0);
 
             const barOuter = fsEl('div', { className: 'bar-outer', style: { marginTop: '6px' } });
@@ -1272,17 +1489,28 @@
             }
 
             const actions = fsEl('div', { className: 'fs-upload-item-actions' });
+            const isFinalizingState = s.status === 'COMPLETING' || s.status === 'FAILED_RETRYABLE' || s.status === 'COMPLETED';
             const isLocallyRunning = activeRunners.has(s.sessionId);
             const isRemotelyActive = !isLocallyRunning && s.status === 'IN_PROGRESS' && !s.needsFileSelection && !s.permissionRequired;
 
-            if (isLocallyRunning && s.status !== 'COMPLETING') {
+            if (s.status === 'FAILED_RETRYABLE') {
+                actions.appendChild(fsEl('button', {
+                    type: 'button',
+                    className: 'small btn-primary fs-dock-retry-finalize',
+                    text: 'Retry Finalize',
+                    onClick: () => {
+                        retryFinalizeAt.delete(s.sessionId);
+                        triggerRecoveryFinalizeIfNeeded(s).catch(() => {});
+                    }
+                }));
+            } else if (isLocallyRunning && !isFinalizingState) {
                 actions.appendChild(fsEl('button', {
                     type: 'button',
                     className: 'small btn-secondary fs-dock-pause',
                     text: 'Pause',
                     onClick: () => pauseUpload(s.sessionId)
                 }));
-            } else if (s.status !== 'COMPLETING' && !isRemotelyActive) {
+            } else if (!isFinalizingState && !isRemotelyActive) {
                 const resumeLabel = s.permissionRequired
                     ? 'Grant Access'
                     : (s.needsFileSelection ? 'Select File to Resume' : 'Resume');
@@ -1307,7 +1535,7 @@
                 }
             }
 
-            if (s.status !== 'COMPLETING') {
+            if (s.status !== 'COMPLETING' && s.status !== 'FAILED_RETRYABLE' && s.status !== 'COMPLETED') {
                 actions.appendChild(fsEl('button', {
                     type: 'button',
                     className: 'small btn-delete fs-dock-cancel',
@@ -1342,10 +1570,13 @@
         if (!pollTimer) {
             pollTimer = setInterval(() => {
                 if (typeof isLoggedIn === 'function' && !isLoggedIn()) return;
-                if (cachedSessions.size > 0 && activeRunners.size === 0) {
+                const hasFinalizing = Array.from(cachedSessions.values()).some(
+                    (s) => s.status === 'COMPLETING' || s.status === 'FAILED_RETRYABLE'
+                );
+                if (hasFinalizing || (cachedSessions.size > 0 && activeRunners.size === 0)) {
                     refreshFromBackend({ autoResumeActive: false });
                 }
-            }, 3500);
+            }, 1800);
         }
     }
 
