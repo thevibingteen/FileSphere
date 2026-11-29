@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CloudVault - Profile</title>
+    <link rel="stylesheet" href="css/style.css" />
+    <link rel="stylesheet" href="css/app.css" />
+    <link rel="stylesheet" href="css/auth.css" />
+    <style>
+        .card { background: white; padding: 24px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.08); margin-bottom: 20px; max-width: 480px; }
+        .info-row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #eee; font-size: 14px; }
+        .info-row span:first-child { color: #666; }
+    </style>
+</head>
+<body>
+    <div class="app-layout">
+        <div id="sidebar" class="sidebar"></div>
+        <div class="page-content">
+            <h1>Profile</h1>
+
+            <div class="card">
+                <h2>Account details</h2>
+                <div class="info-row"><span>Name</span><span id="info-name">-</span></div>
+                <div class="info-row"><span>Email</span><span id="info-email">-</span></div>
+                <div class="info-row"><span>Role</span><span id="info-role">-</span></div>
+                <div class="info-row"><span>Member since</span><span id="info-created">-</span></div>
+            </div>
+
+            <div class="card">
+                <h2>Update name</h2>
+                <div class="form-group">
+                    <input type="text" id="name-input" placeholder="Your name" />
+                </div>
+                <button id="save-name-btn" class="btn-primary" style="width:auto; padding:10px 20px;">Save</button>
+            </div>
+
+            <div class="card">
+                <h2>Change password</h2>
+                <div class="form-group">
+                    <label>Current password</label>
+                    <input type="password" id="current-password" />
+                </div>
+                <div class="form-group">
+                    <label>New password (min 8 characters)</label>
+                    <input type="password" id="new-password" minlength="8" />
+                </div>
+                <button id="change-password-btn" class="btn-primary" style="width:auto; padding:10px 20px;">Change Password</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="js/auth.js"></script>
+    <script src="js/nav.js"></script>
+    <script src="js/toast.js"></script>
+    <script src="js/profile.js"></script>
+    <script>renderSidebar('profile');</script>
+</body>
+</html>

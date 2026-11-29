@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CloudVault - My Files</title>
+    <link rel="stylesheet" href="css/style.css" />
+    <link rel="stylesheet" href="css/app.css" />
+    <style>
+        .upload-box { background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.08); margin-bottom: 20px; }
+        .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; background: white; padding: 14px 20px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.08); margin-bottom: 20px; }
+        .toolbar input, .toolbar select { padding: 8px 10px; border: 1px solid #ccc; border-radius: 6px; font-size: 13px; }
+        .toolbar input[type="text"] { flex: 1; min-width: 160px; }
+        #breadcrumb { margin-bottom: 12px; font-size: 14px; color: #444; }
+        #breadcrumb a { color: #1e2a4a; cursor: pointer; text-decoration: underline; }
+        .folder-grid { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
+        .folder-card { background: white; padding: 14px 18px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); cursor: pointer; display:flex; align-items:center; gap:8px; font-size:14px; }
+        .folder-card:hover { background: #f0f2f8; }
+        table { width: 100%; border-collapse: collapse; background: white; border-radius: 10px; overflow: hidden; box-shadow: 0 2px 10px rgba(0,0,0,0.08); }
+        th, td { text-align: left; padding: 12px 16px; border-bottom: 1px solid #eee; font-size: 14px; }
+        th { background: #f4f6fb; }
+        button.small { padding: 6px 10px; font-size: 12px; margin-right: 4px; border-radius: 5px; border: none; cursor: pointer; }
+        .btn-download { background: #1e2a4a; color: white; }
+        .btn-delete { background: #c0392b; color: white; }
+        .btn-move { background: #888; color: white; }
+        .empty-state { text-align: center; color: #888; padding: 30px; }
+        #new-folder-btn { background:#eee; border:1px solid #ccc; padding:8px 14px; border-radius:6px; cursor:pointer; font-size:13px; }
+    </style>
+</head>
+<body>
+    <div class="app-layout">
+        <div id="sidebar" class="sidebar"></div>
+        <div class="page-content" style="max-width:1000px;">
+            <div class="upload-box">
+                <h2>Upload a file</h2>
+                <p style="color:#666; font-size:13px; margin:6px 0 12px;">Uploads into whichever folder you're currently viewing.</p>
+                <input type="file" id="file-input" />
+                <button id="upload-btn" class="btn-primary" style="width:auto; padding:10px 20px; margin-top:10px;">Upload</button>
+                <div id="upload-message" style="margin-top:10px; font-size:14px;"></div>
+            </div>
+
+            <div class="toolbar">
+                <input type="text" id="search-input" placeholder="Search files by name..." />
+                <select id="type-filter">
+                    <option value="">All types</option>
+                    <option value="documents">Documents</option>
+                    <option value="images">Images</option>
+                    <option value="archives">Archives</option>
+                </select>
+                <select id="sort-by">
+                    <option value="date">Sort: Date</option>
+                    <option value="name">Sort: Name</option>
+                    <option value="size">Sort: Size</option>
+                </select>
+                <select id="sort-dir">
+                    <option value="desc">Descending</option>
+                    <option value="asc">Ascending</option>
+                </select>
+                <button id="new-folder-btn">+ New Folder</button>
+            </div>
+
+            <div id="breadcrumb"></div>
+            <div id="folders-container" class="folder-grid"></div>
+
+            <h2>Files</h2>
+            <div id="files-container"></div>
+        </div>
+    </div>
+
+    <script src="js/auth.js"></script>
+    <script src="js/nav.js"></script>
+    <script src="js/toast.js"></script>
+    <script src="js/files.js"></script>
+    <script>renderSidebar('files');</script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+# Runs on every push / pull request: compiles the project and runs ALL tests.
+# The tests use in-memory H2 and mocked S3, so this needs no AWS account or secrets.
+name: CI
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Build and run tests
+        run: mvn -B verify
+      - name: Build Docker image (sanity check)
+        run: docker build -t cloudvault:ci .

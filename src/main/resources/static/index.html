@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CloudVault</title>
+    <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+
+    <header class="navbar">
+        <div class="logo">☁️ CloudVault</div>
+        <div id="nav-auth"></div>
+    </header>
+
+    <main class="container">
+        <h1>Welcome to CloudVault</h1>
+        <p>This is Phase 3: authentication is now working. File upload and
+           management will be added in later phases.</p>
+
+        <div class="status-card">
+            <h2>Backend connection status</h2>
+            <p id="status-text">Checking...</p>
+        </div>
+
+        <div class="status-card" style="margin-top:20px;">
+            <h2>Protected endpoint test</h2>
+            <p>This calls <code>GET /api/auth/me</code> using your saved JWT.</p>
+            <button id="test-me-btn" class="btn-primary" style="width:auto; padding:10px 20px;">Call /api/auth/me</button>
+            <pre id="me-result" style="margin-top:12px; text-align:left; background:#f4f6fb; padding:12px; border-radius:6px;"></pre>
+        </div>
+    </main>
+
+    <script src="js/auth.js"></script>
+    <script src="js/main.js"></script>
+    <script>
+        const navAuth = document.getElementById('nav-auth');
+        const user = getCurrentUser();
+        if (user) {
+            navAuth.innerHTML = '';
+            const dashLink = document.createElement('a');
+            dashLink.href = 'dashboard.html';
+            dashLink.style.color = 'white';
+            dashLink.style.marginRight = '16px';
+            dashLink.textContent = 'Dashboard';
+            navAuth.appendChild(dashLink);
+            const filesLink = document.createElement('a');
+            filesLink.href = 'files.html';
+            filesLink.style.color = 'white';
+            filesLink.style.marginRight = '16px';
+            filesLink.textContent = 'My Files';
+            navAuth.appendChild(filesLink);
+            navAuth.appendChild(document.createTextNode('Hi, ' + user.name + '\u00A0\u00A0'));
+            const logoutBtn = document.createElement('button');
+            logoutBtn.id = 'logout-btn';
+            logoutBtn.style.cursor = 'pointer';
+            logoutBtn.textContent = 'Logout';
+            navAuth.appendChild(logoutBtn);
+            document.getElementById('logout-btn').addEventListener('click', async () => {
+                await authFetch('/api/auth/logout', { method: 'POST' });
+                clearSession();
+                window.location.reload();
+            });
+        } else {
+            navAuth.innerHTML = '<a href="login.html" style="color:white; margin-right:12px;">Login</a><a href="register.html" style="color:white;">Register</a>';
+        }
+
+        document.getElementById('test-me-btn').addEventListener('click', async () => {
+            const resultEl = document.getElementById('me-result');
+            try {
+                const response = await authFetch('/api/auth/me');
+                const data = await response.json();
+                resultEl.textContent = JSON.stringify(data, null, 2);
+            } catch (err) {
+                resultEl.textContent = 'Error: ' + err.message;
+            }
+        });
+    </script>
+</body>
+</html>

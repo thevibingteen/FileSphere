@@ -1,0 +1,62 @@
+package com.cloudvault.service;
+
+import com.cloudvault.dto.UserResponse;
+import com.cloudvault.entity.ActivityAction;
+import com.cloudvault.entity.User;
+import com.cloudvault.exception.InvalidRequestException;
+import com.cloudvault.exception.ResourceNotFoundException;
+import com.cloudvault.repository.UserRepository;
+import org.springframework.security.authentication.BadCredentialsException;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+
+@Service
+public class UserService {
+
+    private final UserRepository userRepository;
+    private final PasswordEncoder passwordEncoder;
+    private final ActivityLogService activityLogService;
+
+    public UserService(UserRepository userRepository,
+                        PasswordEncoder passwordEncoder,
+                        ActivityLogService activityLogService) {
+        this.userRepository = userRepository;
+        this.passwordEncoder = passwordEncoder;
+        this.activityLogService = activityLogService;
+    }
+
+    public UserResponse getProfile(Long userId) {
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+        return UserResponse.from(user);
+    }
+
+    public UserResponse updateName(Long userId, String newName) {
+        if (newName == null || newName.trim().isBlank()) {
+            throw new InvalidRequestException("Name cannot be blank.");
+        }
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+
+        user.setName(newName.trim());
+        User saved = userRepository.save(user);
+        return UserResponse.from(saved);
+    }
+
+    public void changePassword(Long userId, String currentPassword, String newPassword) {
+        User user = userRepository.findById(userId)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+
+        // Must prove you know the CURRENT password before setting a new
+        // one -- otherwise anyone who steals a still-valid JWT (e.g. from
+        // an unlocked laptop) could lock the real owner out permanently.
+        if (!passwordEncoder.matches(currentPassword, user.getPassword())) {
+            throw new BadCredentialsException("Current password is incorrect.");
+        }
+
+        user.setPassword(passwordEncoder.encode(newPassword));
+        userRepository.save(user);
+
+        activityLogService.log(user, ActivityAction.PASSWORD_CHANGE, "Password changed");
+    }
+}

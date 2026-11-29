@@ -1,0 +1,41 @@
+
+# Maven build files
+target/
+
+# IDE files
+.idea/
+*.iws
+*.iml
+*.ipr
+.vscode/
+.settings/
+.classpath
+.project
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Sensitive configuration files
+application-local.properties
+application-secrets.properties
+*.pem
+*.key
+
+# CloudVault local storage
+cloudvault-storage/
+
+# Logs
+*.log
+error.txt
+
+# Local database files
+*.db
+*.sqlite
+*.backup
