@@ -19,7 +19,7 @@ flowchart LR
 ```mermaid
 flowchart LR
   Br[Browser] -->|HTTPS 443| Cd[Caddy proxy]
-  Cd -->|127.0.0.1:8080| App[CloudVault in Docker on EC2]
+  Cd -->|127.0.0.1:8080| App[FileSphere in Docker on EC2]
   App -->|3306, SG-restricted| RDS[(RDS MySQL, private)]
   App -->|IAM role temp credentials| S3[(S3 private bucket)]
   Br -.->|presigned URL, 10 min| S3

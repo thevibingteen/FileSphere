@@ -1,7 +1,7 @@
 # Phase 14 — Deployment
 
 ## 1. What we are building and WHY
-So far CloudVault runs only on your laptop. Deployment puts it on a server on the internet, **securely**.
+So far FileSphere runs only on your laptop. Deployment puts it on a server on the internet, **securely**.
 Rules we keep: no AWS keys anywhere, private bucket, least-privilege IAM, HTTPS, database not public.
 
 ## 2. Architecture
@@ -10,7 +10,7 @@ Rules we keep: no AWS keys anywhere, private bucket, least-privilege IAM, HTTPS,
                       │  http://127.0.0.1:8080  (never exposed publicly)
                       ▼
           ┌───────── EC2 instance ─────────┐
-          │  Docker container: CloudVault  │──── IAM ROLE (temporary keys, 4 S3 actions only)──▶ S3 bucket (PRIVATE,
+          │  Docker container: FileSphere  │──── IAM ROLE (temporary keys, 4 S3 actions only)──▶ S3 bucket (PRIVATE,
           └────────────────────────────────┘                                                    versioned, encrypted)
                       │ port 3306 (only from EC2's security group)
                       ▼
@@ -40,11 +40,11 @@ cp .env.example .env        # Windows: copy .env.example .env
 ```
 Edit `.env`: set `DB_PASSWORD`, `MYSQL_ROOT_PASSWORD`, `JWT_SECRET` (`openssl rand -base64 48`), `AWS_S3_BUCKET_NAME`, and
 — **for this laptop test only** — uncomment `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` with keys of a dedicated IAM user that has
-the policy from `deploy/aws/iam-policy-cloudvault-app.json`.
+the policy from `deploy/aws/iam-policy-filesphere-app.json`.
 ```
 docker compose up --build
 ```
-Expected: MySQL becomes healthy, then a line like `Started CloudVaultApplication in ... seconds`.
+Expected: MySQL becomes healthy, then a line like `Started FileSphereApplication in ... seconds`.
 Open http://localhost:8080 → register → upload a file. Then edit `.env`, remove the `DDL_AUTO` line (tables exist now) and
 `docker compose up -d` again — the app must still start (that proves `validate` mode is happy).
 
@@ -71,21 +71,21 @@ The code only ever calls: `PutObject` (also covers multipart create/part/complet
 `DeleteObject`, `AbortMultipartUpload` — so the policy grants exactly those four, on objects in **this one bucket**, nothing else
 (no `ListBucket`, no `*`).
 ```
-aws iam create-policy --policy-name CloudVaultS3Access --policy-document file://deploy/aws/iam-policy-cloudvault-app.json
-aws iam create-role --role-name CloudVaultEc2Role --assume-role-policy-document file://deploy/aws/ec2-trust-policy.json
-aws iam attach-role-policy --role-name CloudVaultEc2Role --policy-arn arn:aws:iam::YOUR_ACCOUNT_ID:policy/CloudVaultS3Access
-aws iam create-instance-profile --instance-profile-name CloudVaultEc2Profile
-aws iam add-role-to-instance-profile --instance-profile-name CloudVaultEc2Profile --role-name CloudVaultEc2Role
+aws iam create-policy --policy-name FileSphereS3Access --policy-document file://deploy/aws/iam-policy-filesphere-app.json
+aws iam create-role --role-name FileSphereEc2Role --assume-role-policy-document file://deploy/aws/ec2-trust-policy.json
+aws iam attach-role-policy --role-name FileSphereEc2Role --policy-arn arn:aws:iam::YOUR_ACCOUNT_ID:policy/FileSphereS3Access
+aws iam create-instance-profile --instance-profile-name FileSphereEc2Profile
+aws iam add-role-to-instance-profile --instance-profile-name FileSphereEc2Profile --role-name FileSphereEc2Role
 ```
 (Console: IAM → Roles → Create role → AWS service → EC2 → attach your policy.)
 
 ## 7. Step D — database (RDS MySQL)
-Create an RDS MySQL 8 instance: **Public access = No**, initial database name `cloudvault_db`, a strong master password
+Create an RDS MySQL 8 instance: **Public access = No**, initial database name `filesphere_db`, a strong master password
 (store it in a password manager). Its security group must allow **port 3306 only from the EC2 instance's security group**.
 Note the *endpoint* (looks like `xxxx.region.rds.amazonaws.com`).
 
 ## 8. Step E — the server (EC2)
-1. Launch **Amazon Linux 2023**; attach instance profile `CloudVaultEc2Profile`.
+1. Launch **Amazon Linux 2023**; attach instance profile `FileSphereEc2Profile`.
 2. Security group: inbound 80 + 443 from anywhere, **22 from My IP only**.
 3. Docker containers cannot reach the role credentials with AWS's default metadata setting. Fix once:
    ```
@@ -98,12 +98,12 @@ Note the *endpoint* (looks like `xxxx.region.rds.amazonaws.com`).
    (log out and back in)
 5. Get the code and build:
    ```
-   git clone https://github.com/YOUR_USER/cloudvault.git && cd cloudvault
-   docker build -t cloudvault .
+   git clone https://github.com/YOUR_USER/filesphere.git && cd filesphere
+   docker build -t filesphere .
    ```
-6. Create `/home/ec2-user/cloudvault.env` (permissions `chmod 600`) — **no AWS keys in it**:
+6. Create `/home/ec2-user/filesphere.env` (permissions `chmod 600`) — **no AWS keys in it**:
    ```
-   DB_URL=jdbc:mysql://YOUR_RDS_ENDPOINT:3306/cloudvault_db?useSSL=true&serverTimezone=UTC
+   DB_URL=jdbc:mysql://YOUR_RDS_ENDPOINT:3306/filesphere_db?useSSL=true&serverTimezone=UTC
    DB_USERNAME=admin
    DB_PASSWORD=...
    JWT_SECRET=...
@@ -113,11 +113,11 @@ Note the *endpoint* (looks like `xxxx.region.rds.amazonaws.com`).
    ```
 7. First start (creates tables):
    ```
-   docker run -d --name cloudvault --restart unless-stopped --env-file /home/ec2-user/cloudvault.env -p 127.0.0.1:8080:8080 cloudvault
-   docker logs -f cloudvault
+   docker run -d --name filesphere --restart unless-stopped --env-file /home/ec2-user/filesphere.env -p 127.0.0.1:8080:8080 filesphere
+   docker logs -f filesphere
    ```
-   After you see `Started CloudVaultApplication`, delete the `DDL_AUTO=update` line, then
-   `docker rm -f cloudvault` and run the same `docker run` command again (now in safe `validate` mode).
+   After you see `Started FileSphereApplication`, delete the `DDL_AUTO=update` line, then
+   `docker rm -f filesphere` and run the same `docker run` command again (now in safe `validate` mode).
 
 ## 9. Step F — HTTPS
 You need a domain name pointing (A record) to the EC2 public IP. Install Caddy (see caddyserver.com/docs/install) and use this `Caddyfile`:

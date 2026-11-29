@@ -1,4 +1,4 @@
-# Runs CloudVault + MySQL together with ONE command:   docker compose up --build
+# Runs FileSphere + MySQL together with ONE command:   docker compose up --build
 # Reads secrets from a file named ".env" (see .env.example). Nothing secret is written here.
 services:
   db:
@@ -6,7 +6,7 @@ services:
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
-      MYSQL_DATABASE: cloudvault_db
+      MYSQL_DATABASE: filesphere_db
       MYSQL_USER: ${DB_USERNAME:?set DB_USERNAME in .env}
       MYSQL_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
     volumes:
@@ -28,7 +28,7 @@ services:
     ports:
       - "8080:8080"
     environment:
-      DB_URL: jdbc:mysql://db:3306/cloudvault_db?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+      DB_URL: jdbc:mysql://db:3306/filesphere_db?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
       DB_USERNAME: ${DB_USERNAME}
       DB_PASSWORD: ${DB_PASSWORD}
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
@@ -37,6 +37,8 @@ services:
       # Local-only: pass through if you set them in .env. On EC2, use an IAM role instead.
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      # Local encrypted storage key (if used)
+      FILESPHERE_ENCRYPTION_KEY: ${FILESPHERE_ENCRYPTION_KEY:-}
       # First run creates the tables. After the first successful start, remove this line.
       DDL_AUTO: ${DDL_AUTO:-update}
 

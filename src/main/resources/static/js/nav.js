@@ -18,7 +18,7 @@ function renderSidebar(activePage) {
 
     const brand = document.createElement('div');
     brand.className = 'sidebar-brand';
-    brand.textContent = '☁️ CloudVault';
+    brand.textContent = '☁️ FileSphere';
     sidebar.appendChild(brand);
 
     if (user) {

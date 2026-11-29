@@ -1,4 +1,4 @@
-# CloudVault REST API
+# FileSphere REST API
 
 Base URL: `http://localhost:8080` · All bodies are JSON unless stated · Authenticated calls need the header
 `Authorization: Bearer <token>` (the token comes from register/login). The user is identified **from the token only**; the server ignores any user id in a request.
@@ -7,7 +7,7 @@ Base URL: `http://localhost:8080` · All bodies are JSON unless stated · Authen
 ```json
 { "timestamp": "2026-10-06T10:30:00", "status": 404, "message": "File not found", "path": "/api/files/99" }
 ```
-| Status | Meaning in CloudVault |
+| Status | Meaning in FileSphere |
 |---|---|
 | 400 | validation failed, bad file type/size, folder not empty, empty file |
 | 401 | missing/invalid/expired token, wrong login, wrong current password |

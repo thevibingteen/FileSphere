@@ -20,9 +20,9 @@ FROM eclipse-temurin:17-jre-alpine
 WORKDIR /app
 
 # Security: never run the app as root inside the container.
-RUN addgroup -S cloudvault && adduser -S cloudvault -G cloudvault
-COPY --from=build /build/target/cloudvault-*.jar app.jar
-USER cloudvault
+RUN addgroup -S filesphere && adduser -S filesphere -G filesphere
+COPY --from=build /build/target/filesphere-*.jar app.jar
+USER filesphere
 
 ENV SPRING_PROFILES_ACTIVE=prod \
     JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75"

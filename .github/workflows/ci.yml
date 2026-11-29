@@ -19,4 +19,4 @@ jobs:
       - name: Build and run tests
         run: mvn -B verify
       - name: Build Docker image (sanity check)
-        run: docker build -t cloudvault:ci .
+        run: docker build -t filesphere:ci .

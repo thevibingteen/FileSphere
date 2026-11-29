@@ -1,4 +1,4 @@
-# ☁️ CloudVault
+# ☁️ FileSphere
 
 A secure cloud file storage and management system (a small "Google Drive"), built from scratch with
 **Java + Spring Boot, MySQL and Amazon S3**. Files live in a **private** S3 bucket; metadata, users,
@@ -6,7 +6,7 @@ sharing and history live in MySQL.
 
 > Built phase by phase as a learning + portfolio project. Every security decision is explained in `docs/`.
 
-![CI](https://github.com/YOUR_USER/cloudvault/actions/workflows/ci.yml/badge.svg)
+![CI](https://github.com/YOUR_USER/filesphere/actions/workflows/ci.yml/badge.svg)
 
 <!-- Add screenshots after you run the app. See docs/screenshots/README.md -->
 | Dashboard | My Files |
@@ -87,7 +87,7 @@ docker compose up --build
 
 ## Project structure
 ```
-src/main/java/com/cloudvault/
+src/main/java/com/filesphere/
 ├── config/ (S3Config)  controller/  dto/  entity/  exception/  repository/
 ├── security/ (JWT filter, SecurityConfig)  service/ (business rules + S3Service)  util/ (FileUtils)
 src/main/resources/ application*.properties, static/ (HTML, css, js)

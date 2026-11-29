@@ -28,8 +28,8 @@ application-secrets.properties
 *.pem
 *.key
 
-# CloudVault local storage
-cloudvault-storage/
+# FileSphere local storage
+filesphere-storage/
 
 # Logs
 *.log

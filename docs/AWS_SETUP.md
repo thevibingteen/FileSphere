@@ -12,7 +12,7 @@
 3. **Bucket policy**: `deploy/aws/s3-bucket-policy-tls-only.json` (replace `YOUR_BUCKET_NAME`).
 4. **Lifecycle**: `deploy/aws/s3-lifecycle.json`.
 5. **Local development credentials**: IAM → Users → create a *dedicated* user (no console access) → attach the policy from
-   `deploy/aws/iam-policy-cloudvault-app.json` → create an access key → run `aws configure`.
+   `deploy/aws/iam-policy-filesphere-app.json` → create an access key → run `aws configure`.
    Keys live in `~/.aws/credentials` or environment variables — **never in the project, never on GitHub**.
 6. **Production**: attach an **IAM role** to EC2 instead of keys (see PHASE14-DEPLOYMENT.md).
 7. **Test privacy**: upload a file, copy its "Object URL", open it in a private window → must show *AccessDenied*.

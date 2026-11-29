@@ -5,23 +5,23 @@ Automated tests are small programs that check your code for you. Without them, e
 silently break an old one. For a security-focused project they are also *proof* that your rules work
 ("user B cannot open user A's file").
 
-CloudVault has **74 tests** in three layers:
+FileSphere has **74 tests** in three layers:
 
 | Layer | What runs | Speed | Files |
 |---|---|---|---|
 | **Unit tests** | One class alone; database/S3 replaced by fakes (Mockito) | milliseconds | `FileUtilsTest`, `JwtUtilTest`, `FileServiceTest`, `FileShareServiceTest` |
 | **Integration tests** | The *real* app (controllers + security + JPA) with in-memory **H2** database; only S3 is faked | a few seconds each group | `FileApiIntegrationTest`, `SecurityIntegrationTest` |
-| **Smoke test** | Can Spring start at all? | one startup | `CloudVaultApplicationTests` |
+| **Smoke test** | Can Spring start at all? | one startup | `FileSphereApplicationTests` |
 
 **Why fake S3?** Tests must be free, fast, repeatable and must never touch your real bucket.
 **Why H2?** It is a database that lives only in memory, so tests never touch your real MySQL data.
 
 ## 2. New files (all inside your project)
 ```
-cloudvault/src/test/
+filesphere/src/test/
 ├── resources/application-test.properties        <- test-only settings (H2, throw-away JWT key, 1 MB limit)
-└── java/com/cloudvault/
-    ├── CloudVaultApplicationTests.java          <- REPLACED (now uses the "test" profile)
+└── java/com/filesphere/
+    ├── FileSphereApplicationTests.java          <- REPLACED (now uses the "test" profile)
     ├── util/FileUtilsTest.java
     ├── security/JwtUtilTest.java
     ├── service/FileServiceTest.java
@@ -81,7 +81,7 @@ In IntelliJ: right-click `src/test/java` → **Run 'All Tests'**.
 | Error | Cause | Fix |
 |---|---|---|
 | `Could not resolve placeholder 'jwt.secret'` | test profile not active | class needs `@ActiveProfiles("test")`; file must be `src/test/resources/application-test.properties` |
-| `Communications link failure` / MySQL error in tests | an old test without the test profile | make sure `CloudVaultApplicationTests` was replaced |
+| `Communications link failure` / MySQL error in tests | an old test without the test profile | make sure `FileSphereApplicationTests` was replaced |
 | `Table "USERS" not found` / SQL grammar error on H2 | a reserved word in a column name | copy the *first* error line to me; we rename that column |
 | `cannot find symbol ... record` | Java older than 17 | `java -version` must show 17+ |
 | A test fails with `Status expected:<X> but was:<Y>` | a real behaviour differs from what the test expects | paste the failing test name + message; we decide whether code or test is wrong |

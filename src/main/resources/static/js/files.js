@@ -275,7 +275,7 @@ async function showVersions(id) {
 }
 
 async function shareFile(id) {
-    const choice = prompt('Share with a CloudVault user\'s email, or type "link" for a shareable link:');
+    const choice = prompt('Share with a FileSphere user\'s email, or type "link" for a shareable link:');
     if (!choice) return;
 
     let body;

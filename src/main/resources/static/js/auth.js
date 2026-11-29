@@ -2,8 +2,8 @@
 // We store the JWT in localStorage. It survives page refreshes but is
 // only ever readable by JavaScript running on this exact site origin.
 
-const AUTH_TOKEN_KEY = 'cloudvault_token';
-const AUTH_USER_KEY = 'cloudvault_user';
+const AUTH_TOKEN_KEY = 'filesphere_token';
+const AUTH_USER_KEY = 'filesphere_user';
 
 function saveSession(auth) {
     localStorage.setItem(AUTH_TOKEN_KEY, auth.token);

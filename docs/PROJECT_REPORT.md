@@ -1,7 +1,7 @@
-# CloudVault — Project Report
+# FileSphere — Project Report
 
 ## 1. Abstract
-CloudVault is a secure web-based cloud file storage and management system. Users register, log in, and upload files that are stored
+FileSphere is a secure web-based cloud file storage and management system. Users register, log in, and upload files that are stored
 in a private Amazon S3 bucket while MySQL keeps their metadata. Features include folders, search, trash/restore, file versioning,
 SHA-256 duplicate detection, user-to-user sharing, time-limited revocable links using S3 presigned URLs, a storage dashboard and an
 activity log. The backend is Java Spring Boot with JWT security; the system follows least-privilege IAM, encrypted storage and
@@ -98,7 +98,7 @@ e-mail verification and password reset; Flyway migrations; storage quota enforce
 mobile app.
 
 ## 18. Conclusion
-CloudVault shows how a real cloud storage product separates concerns: bytes in S3, metadata in MySQL, rules in services. By enforcing authorization
+FileSphere shows how a real cloud storage product separates concerns: bytes in S3, metadata in MySQL, rules in services. By enforcing authorization
 on the server, keeping the bucket private, avoiding hard-coded secrets and using least-privilege IAM, it demonstrates practical cloud security. The project
 meets its objectives and provides a base for further features.
 
@@ -152,7 +152,7 @@ meets its objectives and provides a base for further features.
 **What would you improve?** Admin module, direct-to-S3 uploads, refresh tokens/rate limiting, Flyway, quota enforcement.
 
 ## 20. Resume project description
-**CloudVault — Secure Cloud File Storage System** (Java, Spring Boot, MySQL, AWS S3, IAM, Docker) · *GitHub: your-link*
+**FileSphere — Secure Cloud File Storage System** (Java, Spring Boot, MySQL, AWS S3, IAM, Docker) · *GitHub: your-link*
 * Built a full-stack cloud storage app with JWT authentication, BCrypt password hashing and role-based access using Spring Security.
 * Stored files in a private, encrypted, versioned Amazon S3 bucket via the AWS SDK for Java; metadata in MySQL with JPA/Hibernate.
 * Implemented folders, search, trash/restore, version history, SHA-256 duplicate detection, S3 multipart upload, and time-limited share links with presigned URLs.
