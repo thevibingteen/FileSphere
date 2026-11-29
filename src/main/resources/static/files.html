@@ -23,7 +23,7 @@
                 <section class="upload-box" aria-label="Upload workspace">
                     <div class="upload-header">
                         <h2>Upload a file</h2>
-                        <span class="upload-formats">Supported types: pdf, doc, docx, txt, jpg, jpeg, png, zip</span>
+                        <span class="upload-formats" id="upload-formats-label">Supported types: pdf, doc, docx, txt, jpg, jpeg, png, zip, mkv, mp4, mov, avi, webm (supports large files up to 5 GB)</span>
                     </div>
 
                     <div class="drop-zone" id="drop-zone">
@@ -63,6 +63,10 @@
                             <span id="upload-progress-pct">0%</span>
                         </div>
                         <div class="bar-outer"><div class="bar-inner" id="upload-progress-bar"></div></div>
+                        <div class="upload-progress-sub">
+                            <span id="upload-progress-speed"></span>
+                            <button type="button" id="cancel-upload-btn" class="small btn-delete hidden">Cancel upload</button>
+                        </div>
                     </div>
 
                     <div id="upload-message" class="upload-feedback" role="status"></div>
@@ -80,6 +84,7 @@
                         <option value="">All types</option>
                         <option value="documents">Documents</option>
                         <option value="images">Images</option>
+                        <option value="videos">Videos</option>
                         <option value="archives">Archives</option>
                     </select>
                     <select id="sort-by" aria-label="Sort files by">

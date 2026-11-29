@@ -9,14 +9,14 @@ Base URL: `http://localhost:8080` · All bodies are JSON unless stated · Authen
 ```
 | Status | Meaning in FileSphere |
 |---|---|
-| 400 | validation failed, bad file type/size, folder not empty, empty file |
+| 400 | validation failed, bad file type/size/MIME, folder not empty, empty file |
 | 401 | missing/invalid/expired token, wrong login, wrong current password |
 | 403 | logged in but not allowed (e.g. VIEWER trying to upload a new version) |
 | 404 | not found **or not yours** (deliberately identical) |
 | 409 | email already registered; "This file already exists." |
-| 410 | share link invalid, revoked, expired, or file gone |
-| 413 | request larger than server upload limit |
-| 502 | S3 storage failure |
+| 410 | share link invalid, revoked, expired, session expired, or file gone |
+| 413 | request larger than upload limit or user storage quota (including active multipart reservations) |
+| 502 | S3 or encrypted local storage failure |
 | 500 | unexpected error (details only in server log) |
 
 ## Public endpoints
@@ -25,7 +25,7 @@ Base URL: `http://localhost:8080` · All bodies are JSON unless stated · Authen
 | `GET /api/health` | liveness check → `{"status":"UP",...}` |
 | `POST /api/auth/register` | body `{name,email,password(min 8)}` → **201** `{token,tokenType,userId,name,email,role}` |
 | `POST /api/auth/login` | body `{email,password}` → **200** same shape; wrong credentials → 401 "Invalid email or password" |
-| `GET /api/shared/links/{token}` | open a public share link → **302** redirect to a 10-minute presigned S3 URL; invalid/expired/revoked → 410 |
+| `GET /api/shared/links/{token}` | open a public share link → **302** redirect to a short-lived presigned S3 URL when `STORAGE_PROVIDER=s3`, or streamed attachment in `local` mode; invalid/expired/revoked → 410 |
 
 ```bash
 curl -X POST localhost:8080/api/auth/login -H "Content-Type: application/json" \
@@ -44,29 +44,44 @@ curl -X POST localhost:8080/api/auth/login -H "Content-Type: application/json" \
 ## Files (auth required)
 | Method & URL | Authorization | Request → Response |
 |---|---|---|
-| `POST /api/files/upload` | any user; folder must be yours | multipart: `file`, optional `folderId` → **201** FileResponse; errors 400 / 409 duplicate / 502 |
-| `GET /api/files` | own files only | query (all optional): `folderId`, `search`, `type`, `sortBy`=name\|date\|size, `sortDir`=asc\|desc → list. With `search`, whole drive is searched |
+| `GET /api/files/upload-config` | any user | → `{storageProvider,uploadMode,maxProxyUploadBytes,maxMultipartFileSizeBytes,partSizeBytes,allowedExtensions}` |
+| `POST /api/files/upload` | any user; folder must be yours | multipart: `file`, optional `folderId` → **201** FileResponse; errors 400 / 409 duplicate / 413 quota / 502 |
+| `GET /api/files` | own files only | query (all optional): `folderId`, `search`, `type` (`documents`\|`images`\|`videos`\|`archives`), `sortBy`=name\|date\|size, `sortDir`=asc\|desc → list. With `search`, whole drive is searched |
 | `GET /api/files/trash` | own | → list of trashed files |
 | `GET /api/files/{id}` | owner **or** active USER-share | → FileResponse; else 404 |
-| `GET /api/files/{id}/download` | owner or active USER-share | → file bytes (`Content-Disposition: attachment`, `nosniff`) |
+| `GET /api/files/{id}/download` | owner or active USER-share | → streamed file bytes (`Content-Disposition: attachment`, `nosniff`) |
 | `PUT /api/files/{id}/move` | owner | `{"folderId": 5}` (`null` = root) → FileResponse |
-| `DELETE /api/files/{id}` | owner | → moves to Trash (S3 untouched) |
+| `DELETE /api/files/{id}` | owner | → moves to Trash (storage untouched) |
 | `POST /api/files/{id}/restore` | owner | file must be in Trash → FileResponse |
-| `DELETE /api/files/{id}/permanent` | owner | file must be in Trash first (else 400) → deletes all S3 versions + DB rows |
+| `DELETE /api/files/{id}/permanent` | owner | file must be in Trash first (else 400) → deletes all stored versions, active multipart references, shares + DB rows |
 
 FileResponse: `{id, originalName, contentType, size, checksum, currentVersion, deleted, deletedAt, createdAt, updatedAt}`
 
+Default allowed extensions: `pdf, doc, docx, txt, jpg, jpeg, png, zip, mkv, mp4, mov, avi, webm`.
+
+## Large-file multipart uploads (auth required)
+Supports files up to `app.upload.multipart-max-file-size-bytes` (default **5 GB** = `5368709120` bytes) without buffering file bytes in JVM memory.
+
+| Method & URL | Authorization | Request → Response |
+|---|---|---|
+| `POST /api/files/multipart/init` | any user; folder must be yours | `{fileName,contentType,declaredSize,folderId?,expectedChecksum?}` → **201** `{sessionId,uploadId,objectKey,uploadMode,partSizeBytes,totalParts,expiresAt}` (reserves `declaredSize` against quota) |
+| `POST /api/files/{fileId}/versions/multipart/init` | owner, or EDITOR share | `{fileName,contentType,declaredSize,expectedChecksum?}` → **201** MultipartInitResponse (reserves against file owner's quota) |
+| `POST /api/files/multipart/{sessionId}/parts` | session owner | `{partNumbers:[1,2,...]}` → `{sessionId,expiresInSeconds,urls:[{partNumber,url}]}` (`S3_PRESIGNED`: direct browser-to-S3 PUT URLs; `SERVER_CHUNKED`: backend chunk URLs) |
+| `PUT /api/files/multipart/{sessionId}/parts/{partNumber}` | session owner (`SERVER_CHUNKED` / `local` mode) | raw binary chunk stream → `{partNumber,eTag,sizeBytes}` |
+| `POST /api/files/multipart/{sessionId}/complete` | session owner | `{parts:[{partNumber,eTag}],expectedChecksum?}` → **201** FileResponse (completes S3/local upload, computes/verifies SHA-256 & byte size, persists `File` + `FileVersion`, releases reservation) |
+| `DELETE /api/files/multipart/{sessionId}` | session owner | → 200 message (aborts S3/local multipart upload and releases quota reservation immediately) |
+
 ```bash
 curl -X POST localhost:8080/api/files/upload -H "Authorization: Bearer $TOKEN" -F "file=@resume.pdf" -F "folderId=3"
-curl "localhost:8080/api/files?search=report&sortBy=size&sortDir=desc" -H "Authorization: Bearer $TOKEN"
+curl "localhost:8080/api/files?type=videos&sortBy=size&sortDir=desc" -H "Authorization: Bearer $TOKEN"
 ```
 
 ## Versions (auth required)
 | Method & URL | Authorization | Request → Response |
 |---|---|---|
 | `POST /api/files/{id}/versions` | owner, or EDITOR share (VIEWER → 403) | multipart `file` → **201** FileResponse (new `currentVersion`); identical content → 409 |
-| `GET /api/files/{id}/versions` | owner | → `[{id,versionNumber,size,checksum,createdAt}]` newest first |
-| `POST /api/files/{id}/versions/{versionId}/restore` | owner | creates a **new** version with the old content → FileResponse |
+| `GET /api/files/{id}/versions` | owner | → `[{id,versionNumber,contentType,size,checksum,createdAt}]` newest first |
+| `POST /api/files/{id}/versions/{versionId}/restore` | owner | creates a **new** version with the old content (and restores `contentType`) → FileResponse |
 
 ## Folders (auth required, own folders only)
 | Method & URL | Request → Response |
@@ -95,4 +110,4 @@ Link to give someone: `http://host/api/shared/links/{shareToken}`
 | `GET /api/activity?page=0&size=20` | `[{id,action,description,createdAt}]` newest first; size capped at 100 |
 
 ## Not implemented yet
-Admin endpoints (the `ADMIN` role exists), file rename endpoint.
+Admin endpoints (the `ADMIN` role exists), file rename endpoint, ransomware-aware threat detection & verified disaster recovery (planned future phases).

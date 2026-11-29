@@ -76,7 +76,7 @@ public class FileVersionService {
         String safeName = FileUtils.sanitizeFilename(multipartFile.getOriginalFilename());
         Long folderId = (file.getFolder() != null) ? file.getFolder().getId() : null;
         String newS3Key = FileUtils.buildS3Key(owner.getId(), folderId, safeName);
-        String normalizedContentType = FileUtils.normalizeContentType(multipartFile.getContentType());
+        String normalizedContentType = FileUtils.resolveSafeContentType(multipartFile.getOriginalFilename(), multipartFile.getContentType());
 
         String s3VersionId = s3Service.uploadObject(newS3Key, content, normalizedContentType);
         boolean syncRegistered = fileService.registerRollbackDelete(newS3Key);

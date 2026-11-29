@@ -7,7 +7,19 @@ import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MvcResult;
 
+import com.filesphere.entity.User;
+import com.filesphere.service.S3Service;
+import com.filesphere.util.FileUtils;
 import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.Map;
 import java.util.UUID;
 
@@ -30,6 +42,8 @@ class FileApiIntegrationTest extends AbstractIntegrationTest {
     @BeforeEach
     void stubS3() {
         when(s3Service.uploadObject(anyString(), any(byte[].class), any())).thenReturn("fake-s3-version-id");
+        when(s3Service.getStorageProvider()).thenReturn("local");
+        when(s3Service.getUploadMode()).thenReturn("SERVER_CHUNKED");
     }
 
     private String uniqueContent() {
@@ -817,5 +831,230 @@ class FileApiIntegrationTest extends AbstractIntegrationTest {
         mvc.perform(multipart("/api/files/" + fileId + "/versions").file(bobEdit).header("Authorization", bob.bearer()))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.currentVersion").value(2));
+    }
+
+    // ---------------- Phase 4: Real S3 & Large-File Multipart Upload Engine ----------------
+
+    @Test
+    void uploadConfig_returnsConfiguredModeLimitsAndVideoExtensions() throws Exception {
+        TestUser alice = registerUser("Alice");
+        mvc.perform(get("/api/files/upload-config").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.storageProvider").value("local"))
+                .andExpect(jsonPath("$.uploadMode").value("SERVER_CHUNKED"))
+                .andExpect(jsonPath("$.maxProxyUploadBytes").value(1048576L))
+                .andExpect(jsonPath("$.maxMultipartFileSizeBytes").value(5368709120L))
+                .andExpect(jsonPath("$.allowedExtensions", hasItems("pdf", "zip", "mkv", "mp4", "mov", "avi", "webm")));
+    }
+
+    @Test
+    void multipartUpload_s3PresignedMode_threeGigabyteVideoLifecycleAndOwnershipChecks() throws Exception {
+        TestUser alice = registerUser("Alice");
+        TestUser bob = registerUser("Bob");
+
+        long threeGb = 3L * 1024L * 1024L * 1024L;
+        String expectedSha = FileUtils.sha256Hex("simulated-3gb-video".getBytes(StandardCharsets.UTF_8));
+
+        when(s3Service.getStorageProvider()).thenReturn("s3");
+        when(s3Service.getUploadMode()).thenReturn("S3_PRESIGNED");
+        when(s3Service.isS3Mode()).thenReturn(true);
+        when(s3Service.initiateMultipartUpload(anyString(), org.mockito.ArgumentMatchers.eq("video/x-matroska"))).thenReturn("aws-mp-3gb-1");
+        when(s3Service.generatePresignedPartUploadUrl(anyString(), org.mockito.ArgumentMatchers.eq("aws-mp-3gb-1"), org.mockito.ArgumentMatchers.anyInt(), any(Duration.class)))
+                .thenAnswer(inv -> "https://bucket.s3.amazonaws.com/part-" + inv.getArgument(2));
+        when(s3Service.completeMultipartUpload(anyString(), org.mockito.ArgumentMatchers.eq("aws-mp-3gb-1"), org.mockito.ArgumentMatchers.eq(threeGb), org.mockito.ArgumentMatchers.anyList(), any()))
+                .thenReturn(new S3Service.CompletedMultipartResult("s3-ver-3gb", threeGb, expectedSha));
+
+        String initBody = objectMapper.writeValueAsString(Map.of(
+                "filename", "movie-4k.mkv",
+                "contentType", "",
+                "size", threeGb));
+        MvcResult initRes = mvc.perform(post("/api/files/multipart/init")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(initBody))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.uploadMode").value("S3_PRESIGNED"))
+                .andExpect(jsonPath("$.partSizeBytes").value(16L * 1024 * 1024))
+                .andExpect(jsonPath("$.totalParts").value(192))
+                .andReturn();
+
+        String sessionId = JsonPath.read(initRes.getResponse().getContentAsString(), "$.sessionId");
+        int totalParts = ((Number) JsonPath.read(initRes.getResponse().getContentAsString(), "$.totalParts")).intValue();
+
+        // Foreign user cannot fetch part URLs or abort Alice's upload session (returns 404)
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/parts")
+                        .header("Authorization", bob.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"partNumbers\":[1,2]}"))
+                .andExpect(status().isNotFound());
+
+        // Alice fetches part URLs
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/parts")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"partNumbers\":[1,2,192]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.urls", hasSize(3)))
+                .andExpect(jsonPath("$.urls[0].url").value("https://bucket.s3.amazonaws.com/part-1"));
+
+        // Alice completes all 192 parts
+        List<Map<String, Object>> partsPayload = new ArrayList<>();
+        for (int p = 1; p <= totalParts; p++) {
+            partsPayload.add(Map.of("partNumber", p, "eTag", "\"etag-" + p + "\""));
+        }
+        String completeJson = objectMapper.writeValueAsString(Map.of("parts", partsPayload));
+
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/complete")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(completeJson))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.originalName").value("movie-4k.mkv"))
+                .andExpect(jsonPath("$.contentType").value("video/x-matroska"))
+                .andExpect(jsonPath("$.size").value(threeGb))
+                .andExpect(jsonPath("$.checksum").value(expectedSha));
+
+        mvc.perform(get("/api/dashboard").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.storageUsedBytes").value(threeGb));
+    }
+
+    @Test
+    void multipartUpload_concurrentQuotaReservation_preventsOversell_andAbortFreesQuota() throws Exception {
+        TestUser alice = registerUser("Alice");
+        User userEntity = userRepository.findById(alice.id()).orElseThrow();
+        long hundredMb = 100L * 1024 * 1024;
+        long sixtyMb = 60L * 1024 * 1024;
+        userEntity.setStorageQuotaBytes(hundredMb);
+        userRepository.save(userEntity);
+
+        when(s3Service.initiateMultipartUpload(anyString(), anyString())).thenReturn("local-mp-conc-1", "local-mp-conc-2", "local-mp-conc-3");
+
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch go = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        Callable<MvcResult> initCall = () -> {
+            ready.countDown();
+            go.await();
+            String payload = objectMapper.writeValueAsString(Map.of(
+                    "filename", "vid-" + UUID.randomUUID() + ".mp4",
+                    "contentType", "video/mp4",
+                    "size", sixtyMb));
+            return mvc.perform(post("/api/files/multipart/init")
+                            .header("Authorization", alice.bearer())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(payload))
+                    .andReturn();
+        };
+
+        Future<MvcResult> f1 = pool.submit(initCall);
+        Future<MvcResult> f2 = pool.submit(initCall);
+        ready.await();
+        go.countDown();
+
+        MvcResult r1 = f1.get();
+        MvcResult r2 = f2.get();
+        pool.shutdown();
+
+        int s1 = r1.getResponse().getStatus();
+        int s2 = r2.getResponse().getStatus();
+        org.junit.jupiter.api.Assertions.assertTrue((s1 == 201 && s2 == 413) || (s1 == 413 && s2 == 201),
+                "Expected 1 created and 1 quota rejection, got " + s1 + " and " + s2);
+
+        String winnerJson = (s1 == 201 ? r1 : r2).getResponse().getContentAsString();
+        String sessionId = JsonPath.read(winnerJson, "$.sessionId");
+
+        // Aborting the winning session releases the 60 MB reservation immediately
+        mvc.perform(delete("/api/files/multipart/" + sessionId).header("Authorization", alice.bearer()))
+                .andExpect(status().isOk());
+
+        String retryPayload = objectMapper.writeValueAsString(Map.of(
+                "filename", "after-abort.mp4",
+                "contentType", "video/mp4",
+                "size", sixtyMb));
+        mvc.perform(post("/api/files/multipart/init")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(retryPayload))
+                .andExpect(status().isCreated());
+    }
+
+    @Test
+    void multipartUpload_localChunkedMode_andNewVersionAndVideosFilterWorkEndToEnd() throws Exception {
+        TestUser alice = registerUser("Alice");
+
+        // 1. Videos filter check alongside normal uploads
+        uploadTextFile(alice, "notes.txt", uniqueContent());
+        byte[] clipBytes = ("fake-webm-bytes-" + UUID.randomUUID()).getBytes(StandardCharsets.UTF_8);
+        MockMultipartFile smallClip = new MockMultipartFile("file", "teaser.webm", "video/webm", clipBytes);
+        MvcResult clipRes = mvc.perform(multipart("/api/files/upload").file(smallClip).header("Authorization", alice.bearer()))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.contentType").value("video/webm"))
+                .andReturn();
+        long clipId = ((Number) JsonPath.read(clipRes.getResponse().getContentAsString(), "$.id")).longValue();
+        String v1Key = fileRepository.findById(clipId).orElseThrow().getS3Key();
+
+        mvc.perform(get("/api/files").param("type", "videos").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)))
+                .andExpect(jsonPath("$[0].originalName").value("teaser.webm"));
+
+        // 2. Local server-chunked multipart upload for a 2-part new version (18 MB declared at 16 MB/part = 2 parts)
+        long eighteenMb = 18L * 1024 * 1024;
+        String newVerSha = FileUtils.sha256Hex(("v2-stream-" + UUID.randomUUID()).getBytes(StandardCharsets.UTF_8));
+        when(s3Service.initiateMultipartUpload(anyString(), org.mockito.ArgumentMatchers.eq("video/mp4"))).thenReturn("local-mp-v2");
+        when(s3Service.uploadLocalMultipartPart(org.mockito.ArgumentMatchers.eq("local-mp-v2"), org.mockito.ArgumentMatchers.eq(1), any()))
+                .thenReturn(new S3Service.LocalPartUploadResult("\"m1\"", 16L * 1024 * 1024));
+        when(s3Service.uploadLocalMultipartPart(org.mockito.ArgumentMatchers.eq("local-mp-v2"), org.mockito.ArgumentMatchers.eq(2), any()))
+                .thenReturn(new S3Service.LocalPartUploadResult("\"m2\"", 2L * 1024 * 1024));
+        when(s3Service.completeMultipartUpload(anyString(), org.mockito.ArgumentMatchers.eq("local-mp-v2"), org.mockito.ArgumentMatchers.eq(eighteenMb), org.mockito.ArgumentMatchers.anyList(), any()))
+                .thenReturn(new S3Service.CompletedMultipartResult("local-v2-enc", eighteenMb, newVerSha));
+
+        MvcResult verInit = mvc.perform(post("/api/files/" + clipId + "/versions/multipart/init")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "filename", "teaser-v2.mp4",
+                                "contentType", "video/mp4",
+                                "size", eighteenMb))))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.uploadMode").value("SERVER_CHUNKED"))
+                .andExpect(jsonPath("$.totalParts").value(2))
+                .andReturn();
+
+        String sessionId = JsonPath.read(verInit.getResponse().getContentAsString(), "$.sessionId");
+
+        mvc.perform(put("/api/files/multipart/" + sessionId + "/parts/1")
+                        .header("Authorization", alice.bearer())
+                        .content("chunk-one".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.partNumber").value(1))
+                .andExpect(jsonPath("$.eTag").value("\"m1\""));
+
+        mvc.perform(put("/api/files/multipart/" + sessionId + "/parts/2")
+                        .header("Authorization", alice.bearer())
+                        .content("chunk-two".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.partNumber").value(2))
+                .andExpect(jsonPath("$.eTag").value("\"m2\""));
+
+        String completeBody = objectMapper.writeValueAsString(Map.of("parts", List.of(
+                Map.of("partNumber", 1, "eTag", "\"m1\""),
+                Map.of("partNumber", 2, "eTag", "\"m2\""))));
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/complete")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(completeBody))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.currentVersion").value(2))
+                .andExpect(jsonPath("$.contentType").value("video/mp4"))
+                .andExpect(jsonPath("$.size").value(eighteenMb));
+
+        String v2Key = fileRepository.findById(clipId).orElseThrow().getS3Key();
+        org.junit.jupiter.api.Assertions.assertNotEquals(v1Key, v2Key);
+
+        mvc.perform(get("/api/files/" + clipId + "/versions").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(2)));
     }
 }

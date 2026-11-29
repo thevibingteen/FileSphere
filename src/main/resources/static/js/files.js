@@ -2,7 +2,22 @@ if (!isLoggedIn()) {
     window.location.href = 'login.html';
 }
 
-const ALLOWED_EXTENSIONS = ['pdf', 'doc', 'docx', 'txt', 'jpg', 'jpeg', 'png', 'zip'];
+const DEFAULT_ALLOWED_EXTENSIONS = ['pdf', 'doc', 'docx', 'txt', 'jpg', 'jpeg', 'png', 'zip', 'mkv', 'mp4', 'mov', 'avi', 'webm'];
+const MULTIPART_CONCURRENCY = 3;
+const MULTIPART_PART_RETRIES = 3;
+const MULTIPART_URL_BATCH_SIZE = 20;
+
+let uploadConfig = {
+    storageProvider: 'local',
+    uploadMode: 'SERVER_CHUNKED',
+    maxProxyUploadBytes: 25 * 1024 * 1024,
+    maxMultipartFileSizeBytes: 5 * 1024 * 1024 * 1024,
+    partSizeBytes: 16 * 1024 * 1024,
+    allowedExtensions: DEFAULT_ALLOWED_EXTENSIONS.slice()
+};
+let uploadConfigPromise = null;
+let isUploadRunning = false;
+let activeUploadCanceller = null;
 
 let currentFolderId = null;
 let folderPath = [{ id: null, name: 'My Drive' }];
@@ -30,13 +45,74 @@ const progressWrap = document.getElementById('upload-progress-wrap');
 const progressBar = document.getElementById('upload-progress-bar');
 const progressLabel = document.getElementById('upload-progress-label');
 const progressPct = document.getElementById('upload-progress-pct');
+const progressSpeed = document.getElementById('upload-progress-speed');
+const cancelUploadBtn = document.getElementById('cancel-upload-btn');
+const uploadFormatsLabel = document.getElementById('upload-formats-label');
 const viewListBtn = document.getElementById('view-list-btn');
 const viewGridBtn = document.getElementById('view-grid-btn');
 const foldersHeading = document.getElementById('folders-heading');
 
+function getAllowedExtensions() {
+    return (uploadConfig && Array.isArray(uploadConfig.allowedExtensions) && uploadConfig.allowedExtensions.length > 0)
+        ? uploadConfig.allowedExtensions
+        : DEFAULT_ALLOWED_EXTENSIONS;
+}
+
+async function loadUploadConfig() {
+    try {
+        const response = await authFetch('/api/files/upload-config');
+        if (!response.ok) return uploadConfig;
+        const data = await response.json();
+        uploadConfig = Object.assign({}, uploadConfig, data || {});
+        if (uploadFormatsLabel) {
+            const exts = getAllowedExtensions().join(', ');
+            const maxLabel = fsFormatSize(uploadConfig.maxMultipartFileSizeBytes || (5 * 1024 * 1024 * 1024));
+            uploadFormatsLabel.textContent = 'Supported types: ' + exts + ' (supports large files up to ' + maxLabel + ')';
+        }
+    } catch (_) {
+        // Fall back safely to defaults when offline or unauthenticated.
+    }
+    return uploadConfig;
+}
+
+function ensureUploadConfig() {
+    if (!uploadConfigPromise) {
+        uploadConfigPromise = loadUploadConfig();
+    }
+    return uploadConfigPromise;
+}
+
 function getExtension(filename) {
     if (!filename || !filename.includes('.')) return '';
     return filename.slice(filename.lastIndexOf('.') + 1).trim().toLowerCase();
+}
+
+function inferUploadContentType(file) {
+    if (file && file.type) return file.type;
+    const ext = getExtension(file ? file.name : '');
+    if (ext === 'mkv') return 'video/x-matroska';
+    if (ext === 'mp4') return 'video/mp4';
+    if (ext === 'mov') return 'video/quicktime';
+    if (ext === 'avi') return 'video/x-msvideo';
+    if (ext === 'webm') return 'video/webm';
+    return '';
+}
+
+function formatRate(bytesPerSec) {
+    if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return 'Calculating speed...';
+    return fsFormatSize(bytesPerSec) + '/s';
+}
+
+function formatEta(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return '';
+    const rounded = Math.ceil(seconds);
+    if (rounded < 60) return rounded + 's left';
+    const mins = Math.floor(rounded / 60);
+    const secs = rounded % 60;
+    if (mins < 60) return mins + 'm ' + (secs < 10 ? '0' : '') + secs + 's left';
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return hrs + 'h ' + (remMins < 10 ? '0' : '') + remMins + 'm left';
 }
 
 function fileTypeBadgeMeta(filename, contentType) {
@@ -44,9 +120,11 @@ function fileTypeBadgeMeta(filename, contentType) {
     if (ext === 'pdf') return { label: 'PDF', cls: 'ft-pdf' };
     if (ext === 'doc' || ext === 'docx') return { label: ext.toUpperCase(), cls: 'ft-doc' };
     if (['jpg', 'jpeg', 'png'].includes(ext)) return { label: ext.toUpperCase(), cls: 'ft-img' };
+    if (['mkv', 'mp4', 'mov', 'avi', 'webm'].includes(ext)) return { label: ext.toUpperCase(), cls: 'ft-vid' };
     if (ext === 'zip') return { label: 'ZIP', cls: 'ft-zip' };
     if (ext === 'txt') return { label: 'TXT', cls: 'ft-txt' };
     if (contentType && contentType.startsWith('image/')) return { label: 'IMG', cls: 'ft-img' };
+    if (contentType && contentType.startsWith('video/')) return { label: 'VID', cls: 'ft-vid' };
     return { label: ext ? ext.slice(0, 4).toUpperCase() : 'FILE', cls: 'ft-other' };
 }
 
@@ -56,6 +134,7 @@ function setUploadFeedback(text, tone) {
 }
 
 function validateFileBeforeUpload(file) {
+    const allowed = getAllowedExtensions();
     if (!file) {
         return 'Please choose or drop a file first.';
     }
@@ -64,15 +143,20 @@ function validateFileBeforeUpload(file) {
     }
     const ext = getExtension(file.name);
     if (!ext) {
-        return 'Cannot upload "' + file.name + '" (' + fsFormatSize(file.size) + '): file extension is missing. Supported types: ' + ALLOWED_EXTENSIONS.join(', ') + '.';
+        return 'Cannot upload "' + file.name + '" (' + fsFormatSize(file.size) + '): file extension is missing. Supported types: ' + allowed.join(', ') + '.';
     }
-    if (!ALLOWED_EXTENSIONS.includes(ext)) {
-        return 'Unsupported file type ".' + ext + '" (' + fsFormatSize(file.size) + '). Supported types: ' + ALLOWED_EXTENSIONS.join(', ') + '.';
+    if (!allowed.includes(ext)) {
+        return 'Unsupported file type ".' + ext + '" (' + fsFormatSize(file.size) + '). Supported types: ' + allowed.join(', ') + '.';
+    }
+    const maxBytes = uploadConfig.maxMultipartFileSizeBytes || (5 * 1024 * 1024 * 1024);
+    if (file.size > maxBytes) {
+        return 'File "' + file.name + '" (' + fsFormatSize(file.size) + ') exceeds the maximum upload size of ' + fsFormatSize(maxBytes) + '.';
     }
     return null;
 }
 
 function updateSelectedFile(file) {
+    if (isUploadRunning) return;
     selectedUploadFile = file || null;
     if (!selectedFileBar) return;
 
@@ -81,6 +165,8 @@ function updateSelectedFile(file) {
         selectedFileNameEl.textContent = '';
         selectedFileSizeEl.textContent = '';
         if (progressWrap) progressWrap.classList.add('hidden');
+        if (progressSpeed) progressSpeed.textContent = '';
+        if (cancelUploadBtn) cancelUploadBtn.classList.add('hidden');
         setUploadFeedback('', '');
         return;
     }
@@ -93,8 +179,53 @@ function updateSelectedFile(file) {
     if (validationError) {
         setUploadFeedback(validationError, 'error');
     } else {
-        setUploadFeedback('Ready to upload "' + file.name + '" (' + fsFormatSize(file.size) + ').', 'info');
+        const multipartTag = shouldUseMultipart(file) ? ' [multipart]' : '';
+        setUploadFeedback('Ready to upload "' + file.name + '" (' + fsFormatSize(file.size) + ')' + multipartTag + '.', 'info');
     }
+}
+
+function shouldUseMultipart(file) {
+    if (!file) return false;
+    const maxProxy = uploadConfig.maxProxyUploadBytes || (25 * 1024 * 1024);
+    const partSize = uploadConfig.partSizeBytes || (16 * 1024 * 1024);
+    if (file.size > maxProxy) return true;
+    return uploadConfig.uploadMode === 'S3_PRESIGNED' && file.size > partSize;
+}
+
+function setUploadProgressUi(visible, { pct = 0, label = '', speed = '', cancellable = false } = {}) {
+    if (!progressWrap) return;
+    progressWrap.classList.toggle('hidden', !visible);
+    if (!visible) {
+        if (progressSpeed) progressSpeed.textContent = '';
+        if (cancelUploadBtn) {
+            cancelUploadBtn.classList.add('hidden');
+            cancelUploadBtn.disabled = false;
+        }
+        return;
+    }
+    progressBar.style.width = Math.max(0, Math.min(100, pct)) + '%';
+    progressPct.textContent = Math.max(0, Math.min(100, pct)) + '%';
+    if (label) progressLabel.textContent = label;
+    if (progressSpeed) progressSpeed.textContent = speed || '';
+    if (cancelUploadBtn) cancelUploadBtn.classList.toggle('hidden', !cancellable);
+}
+
+function parseJsonSafe(text) {
+    try {
+        return text ? JSON.parse(text) : null;
+    } catch (_) {
+        return null;
+    }
+}
+
+function formatHttpError(status, parsed, fallbackPrefix) {
+    const serverMsg = parsed && parsed.message ? parsed.message : null;
+    if (status === 401) return serverMsg || 'Your session has expired. Please sign in again.';
+    if (status === 413) return serverMsg || 'Upload rejected (HTTP 413): file exceeds size limit or storage quota.';
+    if (status === 409) return serverMsg || 'This file already exists in your workspace.';
+    if (status === 410) return serverMsg || 'Upload session expired or was cancelled.';
+    if (status === 400 || status === 403 || status === 404) return serverMsg || (fallbackPrefix + ' (HTTP ' + status + ').');
+    return serverMsg || (fallbackPrefix + ' (HTTP ' + status + ').');
 }
 
 function xhrUpload(url, formData, fileSize, onProgress) {
@@ -103,45 +234,31 @@ function xhrUpload(url, formData, fileSize, onProgress) {
         xhr.open('POST', url, true);
         xhr.setRequestHeader('Authorization', 'Bearer ' + getToken());
 
+        const startedAt = Date.now();
         xhr.upload.onprogress = (e) => {
             if (e.lengthComputable && onProgress) {
-                const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
-                onProgress(pct, e.loaded, e.total);
+                const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+                const speedBps = e.loaded / elapsedSec;
+                const etaSeconds = speedBps > 0 ? Math.max(0, (e.total - e.loaded) / speedBps) : -1;
+                const pct = Math.min(99, Math.round((e.loaded / e.total) * 100));
+                onProgress(pct, e.loaded, e.total, speedBps, etaSeconds);
             }
         };
 
         xhr.onload = () => {
-            let parsed = null;
-            try {
-                parsed = xhr.responseText ? JSON.parse(xhr.responseText) : null;
-            } catch (_) {
-                parsed = null;
-            }
-
+            const parsed = parseJsonSafe(xhr.responseText);
             if (xhr.status >= 200 && xhr.status < 300) {
                 resolve(parsed || {});
                 return;
             }
-
-            const serverMsg = parsed && parsed.message ? parsed.message : null;
-            if (xhr.status === 401) {
-                reject(new Error(serverMsg || 'Your session has expired. Please sign in again.'));
-            } else if (xhr.status === 413) {
-                reject(new Error(serverMsg || 'Upload rejected (HTTP 413): file exceeds maximum server upload size or storage quota.'));
-            } else if (xhr.status === 409) {
-                reject(new Error(serverMsg || 'This file already exists in your workspace.'));
-            } else if (xhr.status === 400 || xhr.status === 404) {
-                reject(new Error(serverMsg || 'Upload validation failed (HTTP ' + xhr.status + ').'));
-            } else {
-                reject(new Error(serverMsg || 'Server rejected upload (HTTP ' + xhr.status + ').'));
-            }
+            reject(new Error(formatHttpError(xhr.status, parsed, 'Server rejected upload')));
         };
 
         xhr.onerror = () => {
             if (!navigator.onLine) {
                 reject(new Error('Network offline: check your internet connection and try again.'));
-            } else if (fileSize > 25 * 1024 * 1024) {
-                reject(new Error('Connection interrupted: the server rejected or reset the transfer. Files of ' + fsFormatSize(fileSize) + ' exceed typical backend upload size limits.'));
+            } else if (fileSize > (uploadConfig.maxProxyUploadBytes || 25 * 1024 * 1024)) {
+                reject(new Error('Connection interrupted: file exceeds single-request upload limit.'));
             } else {
                 reject(new Error('Cannot reach the FileSphere backend server. Ensure the server is running and try again.'));
             }
@@ -153,6 +270,244 @@ function xhrUpload(url, formData, fileSize, onProgress) {
 
         xhr.send(formData);
     });
+}
+
+function uploadPartWithXhr(url, blob, isServerChunked, activeXhrs, onLoaded) {
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        activeXhrs.add(xhr);
+        xhr.open('PUT', url, true);
+        if (isServerChunked) {
+            xhr.setRequestHeader('Authorization', 'Bearer ' + getToken());
+            xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        }
+
+        xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable && onLoaded) {
+                onLoaded(e.loaded);
+            }
+        };
+
+        xhr.onload = () => {
+            activeXhrs.delete(xhr);
+            if (xhr.status >= 200 && xhr.status < 300) {
+                if (isServerChunked) {
+                    const parsed = parseJsonSafe(xhr.responseText);
+                    if (!parsed || !parsed.eTag) {
+                        reject(new Error('Server chunk upload response did not include an ETag.'));
+                        return;
+                    }
+                    resolve(parsed.eTag);
+                } else {
+                    const eTag = xhr.getResponseHeader('ETag') || xhr.getResponseHeader('etag');
+                    if (!eTag) {
+                        reject(new Error('S3 bucket CORS configuration did not expose the ETag header required for multipart completion.'));
+                        return;
+                    }
+                    resolve(eTag);
+                }
+                return;
+            }
+            const parsedErr = parseJsonSafe(xhr.responseText);
+            const err = new Error(formatHttpError(xhr.status, parsedErr, 'Part upload failed'));
+            err.httpStatus = xhr.status;
+            reject(err);
+        };
+
+        xhr.onerror = () => {
+            activeXhrs.delete(xhr);
+            reject(new Error(navigator.onLine ? 'Network error during chunk upload.' : 'Network offline during chunk upload.'));
+        };
+
+        xhr.ontimeout = () => {
+            activeXhrs.delete(xhr);
+            reject(new Error('Chunk upload timed out.'));
+        };
+
+        xhr.onabort = () => {
+            activeXhrs.delete(xhr);
+            const abortErr = new Error('Upload cancelled by user.');
+            abortErr.isAbort = true;
+            reject(abortErr);
+        };
+
+        xhr.send(blob);
+    });
+}
+
+async function uploadFileMultipart(file, { folderId = null, targetFileId = null, onProgress = null } = {}) {
+    await ensureUploadConfig();
+
+    const initEndpoint = targetFileId
+        ? '/api/files/' + targetFileId + '/versions/multipart/init'
+        : '/api/files/multipart/init';
+    const initPayload = {
+        filename: file.name,
+        contentType: inferUploadContentType(file),
+        size: file.size
+    };
+    if (!targetFileId && folderId) {
+        initPayload.folderId = folderId;
+    }
+
+    const initRes = await authFetch(initEndpoint, {
+        method: 'POST',
+        body: JSON.stringify(initPayload)
+    });
+    const initData = await initRes.json().catch(() => ({}));
+    if (!initRes.ok) {
+        throw new Error(formatHttpError(initRes.status, initData, 'Could not initialize multipart upload'));
+    }
+
+    const sessionId = initData.sessionId;
+    const partSizeBytes = initData.partSizeBytes;
+    const totalParts = initData.totalParts;
+    const isServerChunked = initData.uploadMode !== 'S3_PRESIGNED';
+
+    let cancelled = false;
+    const activeXhrs = new Set();
+    const partLoaded = new Float64Array(totalParts);
+    const completedParts = new Array(totalParts);
+    let completedCount = 0;
+    const startedAt = Date.now();
+
+    const emitProgress = (forcePhaseLabel) => {
+        if (!onProgress) return;
+        let uploadedBytes = 0;
+        for (let i = 0; i < totalParts; i++) {
+            uploadedBytes += partLoaded[i];
+        }
+        const boundedBytes = Math.min(file.size, uploadedBytes);
+        const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+        const speedBps = boundedBytes / elapsedSec;
+        const etaSeconds = speedBps > 0 ? Math.max(0, (file.size - boundedBytes) / speedBps) : -1;
+        const pct = Math.min(99, Math.round((boundedBytes / file.size) * 100));
+        onProgress({
+            pct,
+            loaded: boundedBytes,
+            total: file.size,
+            completedParts: completedCount,
+            totalParts,
+            speedBps,
+            etaSeconds,
+            phaseLabel: forcePhaseLabel || null
+        });
+    };
+
+    activeUploadCanceller = async () => {
+        if (cancelled) return;
+        cancelled = true;
+        activeXhrs.forEach(xhr => {
+            try { xhr.abort(); } catch (_) {}
+        });
+        try {
+            await authFetch('/api/files/multipart/' + encodeURIComponent(sessionId), { method: 'DELETE' });
+        } catch (_) {}
+    };
+
+    const presignedUrlCache = new Map();
+    const presignedBatchPromises = new Map();
+
+    async function getPartTargetUrl(partNumber) {
+        if (isServerChunked) {
+            return '/api/files/multipart/' + encodeURIComponent(sessionId) + '/parts/' + partNumber;
+        }
+        if (presignedUrlCache.has(partNumber)) {
+            return presignedUrlCache.get(partNumber);
+        }
+        const batchStart = Math.floor((partNumber - 1) / MULTIPART_URL_BATCH_SIZE) * MULTIPART_URL_BATCH_SIZE + 1;
+        if (!presignedBatchPromises.has(batchStart)) {
+            const batchEnd = Math.min(totalParts, batchStart + MULTIPART_URL_BATCH_SIZE - 1);
+            const partNumbers = [];
+            for (let p = batchStart; p <= batchEnd; p++) partNumbers.push(p);
+
+            const batchPromise = (async () => {
+                const res = await authFetch('/api/files/multipart/' + encodeURIComponent(sessionId) + '/parts', {
+                    method: 'POST',
+                    body: JSON.stringify({ partNumbers })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    throw new Error(formatHttpError(res.status, data, 'Could not fetch part upload URLs'));
+                }
+                (data.urls || []).forEach(entry => presignedUrlCache.set(entry.partNumber, entry.url));
+            })();
+            presignedBatchPromises.set(batchStart, batchPromise);
+        }
+        await presignedBatchPromises.get(batchStart);
+        return presignedUrlCache.get(partNumber);
+    }
+
+    try {
+        let nextPartIndex = 0;
+
+        async function worker() {
+            while (!cancelled) {
+                const partIdx = nextPartIndex++;
+                if (partIdx >= totalParts) return;
+
+                const partNumber = partIdx + 1;
+                const start = partIdx * partSizeBytes;
+                const end = Math.min(file.size, start + partSizeBytes);
+                const chunk = file.slice(start, end);
+
+                let attempt = 0;
+                while (true) {
+                    if (cancelled) throw Object.assign(new Error('Upload cancelled by user.'), { isAbort: true });
+                    attempt++;
+                    try {
+                        const targetUrl = await getPartTargetUrl(partNumber);
+                        const eTag = await uploadPartWithXhr(targetUrl, chunk, isServerChunked, activeXhrs, (loaded) => {
+                            partLoaded[partIdx] = Math.min(chunk.size, loaded);
+                            emitProgress();
+                        });
+                        partLoaded[partIdx] = chunk.size;
+                        completedParts[partIdx] = { partNumber, eTag };
+                        completedCount++;
+                        emitProgress();
+                        break;
+                    } catch (err) {
+                        partLoaded[partIdx] = 0;
+                        emitProgress();
+                        const nonRetryable = err.isAbort || (err.httpStatus && err.httpStatus >= 400 && err.httpStatus < 500 && err.httpStatus !== 408 && err.httpStatus !== 429);
+                        if (cancelled || nonRetryable || attempt >= MULTIPART_PART_RETRIES) {
+                            throw err;
+                        }
+                        await new Promise(r => setTimeout(r, 500 * attempt));
+                    }
+                }
+            }
+        }
+
+        const workerCount = Math.min(MULTIPART_CONCURRENCY, totalParts);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+        if (cancelled) {
+            throw Object.assign(new Error('Upload cancelled by user.'), { isAbort: true });
+        }
+
+        activeUploadCanceller = null;
+        if (cancelUploadBtn) cancelUploadBtn.classList.add('hidden');
+        emitProgress('Finalizing and verifying file integrity...');
+
+        const completeRes = await authFetch('/api/files/multipart/' + encodeURIComponent(sessionId) + '/complete', {
+            method: 'POST',
+            body: JSON.stringify({ parts: completedParts })
+        });
+        const completeData = await completeRes.json().catch(() => ({}));
+        if (!completeRes.ok) {
+            throw new Error(formatHttpError(completeRes.status, completeData, 'Could not finalize multipart upload'));
+        }
+        return completeData;
+    } catch (err) {
+        activeUploadCanceller = null;
+        if (!cancelled) {
+            try {
+                await authFetch('/api/files/multipart/' + encodeURIComponent(sessionId), { method: 'DELETE' });
+            } catch (_) {}
+        }
+        throw err;
+    }
 }
 
 function renderBreadcrumb() {
@@ -493,56 +848,119 @@ if (dropZone) {
     });
 }
 
-uploadBtn.addEventListener('click', async () => {
-    const file = selectedUploadFile || (fileInput.files && fileInput.files[0]);
+if (cancelUploadBtn) {
+    cancelUploadBtn.addEventListener('click', async () => {
+        if (!activeUploadCanceller) return;
+        cancelUploadBtn.disabled = true;
+        cancelUploadBtn.textContent = 'Cancelling...';
+        await activeUploadCanceller();
+        cancelUploadBtn.textContent = 'Cancel upload';
+    });
+}
+
+async function performUpload(file, targetFileId = null) {
+    await ensureUploadConfig();
     const validationError = validateFileBeforeUpload(file);
     if (validationError) {
         setUploadFeedback(validationError, 'error');
-        return;
+        if (targetFileId) showToast(validationError, 'error');
+        return null;
     }
 
-    const formData = new FormData();
-    formData.append('file', file);
-    if (currentFolderId) formData.append('folderId', currentFolderId);
-
+    isUploadRunning = true;
     uploadBtn.disabled = true;
+    if (clearFileBtn) clearFileBtn.disabled = true;
+    if (browseFilesBtn) browseFilesBtn.disabled = true;
     const origBtnText = uploadBtn.textContent;
     uploadBtn.textContent = 'Uploading...';
-    if (progressWrap) {
-        progressWrap.classList.remove('hidden');
-        progressBar.style.width = '0%';
-        progressLabel.textContent = 'Uploading ' + file.name + '...';
-        progressPct.textContent = '0%';
-    }
-    setUploadFeedback('Uploading "' + file.name + '" (' + fsFormatSize(file.size) + ')...', 'info');
+
+    const useMultipart = shouldUseMultipart(file);
+    setUploadProgressUi(true, {
+        pct: 0,
+        label: (useMultipart ? 'Initializing multipart upload for ' : 'Uploading ') + file.name + '...',
+        speed: useMultipart ? 'Preparing chunks...' : 'Connecting...',
+        cancellable: useMultipart
+    });
+    setUploadFeedback(
+        (targetFileId ? 'Uploading new version "' : 'Uploading "') + file.name + '" (' + fsFormatSize(file.size) + ')...',
+        'info'
+    );
 
     try {
-        const data = await xhrUpload('/api/files/upload', formData, file.size, (pct, loaded, total) => {
-            if (progressWrap) {
-                progressBar.style.width = pct + '%';
-                progressLabel.textContent = fsFormatSize(loaded) + ' / ' + fsFormatSize(total);
-                progressPct.textContent = pct + '%';
-            }
-        });
-
-        if (progressWrap) {
-            progressBar.style.width = '100%';
-            progressPct.textContent = '100%';
+        let data;
+        if (useMultipart) {
+            data = await uploadFileMultipart(file, {
+                folderId: currentFolderId,
+                targetFileId,
+                onProgress: (info) => {
+                    const partInfo = ' • Part ' + info.completedParts + '/' + info.totalParts;
+                    const label = info.phaseLabel || (fsFormatSize(info.loaded) + ' / ' + fsFormatSize(info.total) + partInfo);
+                    const eta = formatEta(info.etaSeconds);
+                    const speedText = info.phaseLabel
+                        ? 'Please wait...'
+                        : (formatRate(info.speedBps) + (eta ? ' • ' + eta : ''));
+                    setUploadProgressUi(true, {
+                        pct: info.pct,
+                        label,
+                        speed: speedText,
+                        cancellable: !info.phaseLabel
+                    });
+                }
+            });
+        } else {
+            const formData = new FormData();
+            formData.append('file', file);
+            if (!targetFileId && currentFolderId) formData.append('folderId', currentFolderId);
+            const endpoint = targetFileId ? ('/api/files/' + targetFileId + '/versions') : '/api/files/upload';
+            data = await xhrUpload(endpoint, formData, file.size, (pct, loaded, total, speedBps, etaSeconds) => {
+                const eta = formatEta(etaSeconds);
+                setUploadProgressUi(true, {
+                    pct,
+                    label: fsFormatSize(loaded) + ' / ' + fsFormatSize(total),
+                    speed: formatRate(speedBps) + (eta ? ' • ' + eta : ''),
+                    cancellable: false
+                });
+            });
         }
-        setUploadFeedback('Uploaded "' + data.originalName + '" (' + fsFormatSize(data.size) + ').', 'success');
-        showToast('Uploaded ' + data.originalName, 'success');
-        fileInput.value = '';
-        selectedUploadFile = null;
-        if (selectedFileBar) selectedFileBar.classList.add('hidden');
+
+        setUploadProgressUi(true, {
+            pct: 100,
+            label: 'Completed "' + data.originalName + '" (' + fsFormatSize(data.size) + ')',
+            speed: 'Verified',
+            cancellable: false
+        });
+        if (targetFileId) {
+            setUploadFeedback('Uploaded "' + data.originalName + '" as version ' + data.currentVersion + '.', 'success');
+            showToast('Uploaded as version ' + data.currentVersion + '.', 'success');
+        } else {
+            setUploadFeedback('Uploaded "' + data.originalName + '" (' + fsFormatSize(data.size) + ').', 'success');
+            showToast('Uploaded ' + data.originalName, 'success');
+            fileInput.value = '';
+            selectedUploadFile = null;
+            if (selectedFileBar) selectedFileBar.classList.add('hidden');
+        }
         loadFiles();
+        return data;
     } catch (err) {
-        if (progressWrap) progressWrap.classList.add('hidden');
-        setUploadFeedback(err.message, 'error');
-        showToast(err.message, 'error');
+        setUploadProgressUi(false);
+        const msg = err && err.message ? err.message : 'Upload failed.';
+        setUploadFeedback(msg, err && err.isAbort ? 'info' : 'error');
+        showToast(msg, err && err.isAbort ? 'info' : 'error');
+        return null;
     } finally {
+        isUploadRunning = false;
+        activeUploadCanceller = null;
         uploadBtn.disabled = false;
+        if (clearFileBtn) clearFileBtn.disabled = false;
+        if (browseFilesBtn) browseFilesBtn.disabled = false;
         uploadBtn.textContent = origBtnText;
     }
+}
+
+uploadBtn.addEventListener('click', async () => {
+    if (isUploadRunning) return;
+    const file = selectedUploadFile || (fileInput.files && fileInput.files[0]);
+    await performUpload(file, null);
 });
 
 async function downloadFile(id, filename) {
@@ -591,28 +1009,16 @@ function deleteFile(id, name) {
 }
 
 function newVersion(id) {
+    if (isUploadRunning) {
+        showToast('An upload is already in progress.', 'info');
+        return;
+    }
     const picker = document.createElement('input');
     picker.type = 'file';
     picker.onchange = async () => {
         const file = picker.files && picker.files[0];
         if (!file) return;
-
-        const err = validateFileBeforeUpload(file);
-        if (err) {
-            showToast(err, 'error');
-            return;
-        }
-
-        const formData = new FormData();
-        formData.append('file', file);
-        showToast('Uploading new version...', 'info');
-        try {
-            const data = await xhrUpload('/api/files/' + id + '/versions', formData, file.size);
-            showToast('Uploaded as version ' + data.currentVersion + '.', 'success');
-            loadFiles();
-        } catch (uploadErr) {
-            showToast(uploadErr.message, 'error');
-        }
+        await performUpload(file, id);
     };
     picker.click();
 }
@@ -962,4 +1368,5 @@ sortBy.addEventListener('change', () => loadFiles());
 sortDir.addEventListener('change', () => loadFiles());
 
 renderViewToggleState();
+ensureUploadConfig();
 loadEverything();

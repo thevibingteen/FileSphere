@@ -5,6 +5,8 @@ import com.filesphere.entity.ActivityAction;
 import com.filesphere.entity.FileShare;
 import com.filesphere.entity.FileVersion;
 import com.filesphere.entity.Folder;
+import com.filesphere.entity.MultipartUploadSession;
+import com.filesphere.entity.MultipartUploadStatus;
 import com.filesphere.entity.SharePermission;
 import com.filesphere.entity.ShareType;
 import com.filesphere.entity.User;
@@ -18,10 +20,13 @@ import com.filesphere.repository.FileRepository;
 import com.filesphere.repository.FileShareRepository;
 import com.filesphere.repository.FileVersionRepository;
 import com.filesphere.repository.FolderRepository;
+import com.filesphere.repository.MultipartUploadPartRepository;
+import com.filesphere.repository.MultipartUploadSessionRepository;
 import com.filesphere.repository.UserRepository;
 import com.filesphere.util.FileUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -53,12 +58,17 @@ public class FileService {
     private final FileShareRepository fileShareRepository;
     private final S3Service s3Service;
     private final ActivityLogService activityLogService;
+    private final MultipartUploadSessionRepository multipartUploadSessionRepository;
+    private final MultipartUploadPartRepository multipartUploadPartRepository;
 
-    @Value("${app.upload.max-file-size-mb}")
-    private long maxFileSizeMb;
+    @Value("${app.upload.max-file-size-mb:25}")
+    private long maxFileSizeMb = 25L;
 
-    @Value("${app.upload.allowed-extensions}")
-    private String allowedExtensionsRaw;
+    @Value("${app.upload.multipart-max-file-size-bytes:5368709120}")
+    private long maxMultipartFileSizeBytes = 5L * 1024 * 1024 * 1024;
+
+    @Value("${app.upload.allowed-extensions:pdf,doc,docx,txt,jpg,jpeg,png,zip,mkv,mp4,mov,avi,webm}")
+    private String allowedExtensionsRaw = "pdf,doc,docx,txt,jpg,jpeg,png,zip,mkv,mp4,mov,avi,webm";
 
     public FileService(FileRepository fileRepository,
                         FileVersionRepository fileVersionRepository,
@@ -67,6 +77,20 @@ public class FileService {
                         FileShareRepository fileShareRepository,
                         S3Service s3Service,
                         ActivityLogService activityLogService) {
+        this(fileRepository, fileVersionRepository, folderRepository, userRepository,
+                fileShareRepository, s3Service, activityLogService, null, null);
+    }
+
+    @Autowired
+    public FileService(FileRepository fileRepository,
+                        FileVersionRepository fileVersionRepository,
+                        FolderRepository folderRepository,
+                        UserRepository userRepository,
+                        FileShareRepository fileShareRepository,
+                        S3Service s3Service,
+                        ActivityLogService activityLogService,
+                        MultipartUploadSessionRepository multipartUploadSessionRepository,
+                        MultipartUploadPartRepository multipartUploadPartRepository) {
         this.fileRepository = fileRepository;
         this.fileVersionRepository = fileVersionRepository;
         this.folderRepository = folderRepository;
@@ -74,6 +98,8 @@ public class FileService {
         this.fileShareRepository = fileShareRepository;
         this.s3Service = s3Service;
         this.activityLogService = activityLogService;
+        this.multipartUploadSessionRepository = multipartUploadSessionRepository;
+        this.multipartUploadPartRepository = multipartUploadPartRepository;
     }
 
     @Transactional
@@ -110,7 +136,8 @@ public class FileService {
 
         String safeName = FileUtils.sanitizeFilename(multipartFile.getOriginalFilename());
         String s3Key = FileUtils.buildS3Key(ownerId, folderId, safeName);
-        String normalizedContentType = FileUtils.normalizeContentType(multipartFile.getContentType());
+        String normalizedContentType = FileUtils.resolveSafeContentType(
+                multipartFile.getOriginalFilename(), multipartFile.getContentType());
 
         String s3VersionId = s3Service.uploadObject(s3Key, content, normalizedContentType);
         boolean syncRegistered = registerRollbackDelete(s3Key);
@@ -203,6 +230,9 @@ public class FileService {
             case "archive":
             case "archives":
                 return Set.of("zip");
+            case "video":
+            case "videos":
+                return Set.of("mkv", "mp4", "mov", "avi", "webm");
             default:
                 // Not a known category -- treat it as an exact extension, e.g. "pdf"
                 return Set.of(type.toLowerCase());
@@ -398,6 +428,28 @@ public class FileService {
         User owner = file.getOwner();
         String originalName = file.getOriginalName();
 
+        if (multipartUploadSessionRepository != null) {
+            List<MultipartUploadSession> targetSessions = multipartUploadSessionRepository.findByTargetFileId(fileId);
+            for (MultipartUploadSession session : targetSessions) {
+                if (session.isReservedBytesActive()
+                        && (session.getStatus() == MultipartUploadStatus.INITIATED
+                            || session.getStatus() == MultipartUploadStatus.IN_PROGRESS)) {
+                    allS3Keys.add(session.getS3Key());
+                    try {
+                        s3Service.abortMultipartUpload(session.getS3Key(), session.getS3UploadId());
+                    } catch (RuntimeException ex) {
+                        log.warn("Failed to abort in-progress version upload {} during file permanent deletion",
+                                session.getSessionId(), ex);
+                    }
+                    session.setStatus(MultipartUploadStatus.ABORTED);
+                    session.setReservedBytesActive(false);
+                }
+                if (multipartUploadPartRepository != null) {
+                    multipartUploadPartRepository.deleteBySessionId(session.getId());
+                }
+                multipartUploadSessionRepository.delete(session);
+            }
+        }
         if (!shares.isEmpty()) {
             fileShareRepository.deleteAll(shares);
         }
@@ -423,12 +475,52 @@ public class FileService {
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
     }
 
-    void assertWithinQuota(User owner, long additionalBytes) {
-        long currentUsed = fileRepository.sumRetainedBytesByOwner(owner.getId());
+    public void assertWithinQuota(User owner, long additionalBytes) {
+        long retainedUsed = fileRepository.sumRetainedBytesByOwner(owner.getId());
+        long reservedUsed = (multipartUploadSessionRepository != null)
+                ? multipartUploadSessionRepository.sumActiveReservedBytesByOwner(owner.getId(), LocalDateTime.now())
+                : 0L;
+        long currentUsed = retainedUsed + reservedUsed;
         long quota = owner.getStorageQuotaBytes();
         if (currentUsed > quota || additionalBytes > quota - currentUsed) {
             throw new StorageQuotaExceededException(
-                    "Storage quota exceeded. Please permanently delete unused files to free space.");
+                    "Storage quota exceeded. Wait for active uploads or permanently delete unused files to free space.");
+        }
+    }
+
+    public List<String> getAllowedExtensionsList() {
+        return Arrays.stream(allowedExtensionsRaw.split(","))
+                .map(String::trim)
+                .map(String::toLowerCase)
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.toList());
+    }
+
+    public String validateAllowedExtension(String filename) {
+        String extension = FileUtils.extractExtension(filename);
+        Set<String> allowedExtensions = new HashSet<>(getAllowedExtensionsList());
+        if (extension.isBlank() || !allowedExtensions.contains(extension)) {
+            throw new InvalidRequestException(
+                    "File type '." + extension + "' is not allowed. Allowed types: " + allowedExtensionsRaw);
+        }
+        return extension;
+    }
+
+    public long getMaxProxyUploadBytes() {
+        return maxFileSizeMb * 1024L * 1024L;
+    }
+
+    public long getMaxMultipartFileSizeBytes() {
+        return maxMultipartFileSizeBytes;
+    }
+
+    public void validateMultipartDeclaredSize(long declaredSize) {
+        if (declaredSize <= 0) {
+            throw new InvalidRequestException("File size must be greater than zero.");
+        }
+        if (declaredSize > maxMultipartFileSizeBytes) {
+            throw new InvalidRequestException(
+                    "File exceeds the maximum allowed upload size of " + (maxMultipartFileSizeBytes / (1024L * 1024L * 1024L)) + " GB.");
         }
     }
 
@@ -498,18 +590,9 @@ public class FileService {
             throw new InvalidRequestException("Cannot upload an empty file.");
         }
 
-        String extension = FileUtils.extractExtension(file.getOriginalFilename());
-        Set<String> allowedExtensions = Arrays.stream(allowedExtensionsRaw.split(","))
-                .map(String::trim)
-                .map(String::toLowerCase)
-                .collect(Collectors.toSet());
+        validateAllowedExtension(file.getOriginalFilename());
 
-        if (extension.isBlank() || !allowedExtensions.contains(extension)) {
-            throw new InvalidRequestException(
-                    "File type '." + extension + "' is not allowed. Allowed types: " + allowedExtensionsRaw);
-        }
-
-        long maxBytes = maxFileSizeMb * 1024 * 1024;
+        long maxBytes = getMaxProxyUploadBytes();
         if (file.getSize() > maxBytes) {
             throw new InvalidRequestException("File exceeds the maximum allowed size of " + maxFileSizeMb + " MB.");
         }

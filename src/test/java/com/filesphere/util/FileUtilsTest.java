@@ -1,6 +1,10 @@
 package com.filesphere.util;
 
+import com.filesphere.exception.InvalidRequestException;
 import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -126,5 +130,28 @@ class FileUtilsTest {
         String normalized = FileUtils.normalizeContentType(oversized);
         assertEquals(150, normalized.length());
         assertEquals("a".repeat(150), normalized);
+    }
+
+    @Test
+    void sha256Stream_matchesByteArrayVectorAndEmptyStream() throws Exception {
+        String abcHash = FileUtils.sha256Hex(new ByteArrayInputStream("abc".getBytes(StandardCharsets.UTF_8)));
+        assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", abcHash);
+        String emptyHash = FileUtils.sha256Hex(new ByteArrayInputStream(new byte[0]));
+        assertEquals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", emptyHash);
+    }
+
+    @Test
+    void resolveSafeContentType_sanitizesVideosCanonicalizesAndBlocksDangerousMimes() {
+        assertEquals("video/x-matroska", FileUtils.resolveSafeContentType("movie.mkv", ""));
+        assertEquals("video/x-matroska", FileUtils.resolveSafeContentType("movie.mkv", "application/octet-stream"));
+        assertEquals("video/mp4", FileUtils.resolveSafeContentType("clip.mp4", "video/mp4"));
+        assertEquals("application/pdf", FileUtils.resolveSafeContentType("doc.pdf", "image/png"));
+        assertEquals("application/pdf", FileUtils.resolveSafeContentType("doc.pdf", "application/pdf; charset=utf-8"));
+        assertThrows(InvalidRequestException.class, () ->
+                FileUtils.resolveSafeContentType("evil.txt", "text/html"));
+        assertThrows(InvalidRequestException.class, () ->
+                FileUtils.resolveSafeContentType("evil.png", "image/svg+xml"));
+        assertThrows(InvalidRequestException.class, () ->
+                FileUtils.resolveSafeContentType("evil.zip", "application/javascript"));
     }
 }

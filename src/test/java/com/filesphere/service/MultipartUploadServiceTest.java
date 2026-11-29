@@ -1,0 +1,304 @@
+package com.filesphere.service;
+
+import com.filesphere.dto.*;
+import com.filesphere.entity.*;
+import com.filesphere.exception.*;
+import com.filesphere.repository.*;
+import com.filesphere.util.FileUtils;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class MultipartUploadServiceTest {
+
+    @Mock private MultipartUploadSessionRepository sessionRepository;
+    @Mock private MultipartUploadPartRepository partRepository;
+    @Mock private FileRepository fileRepository;
+    @Mock private FileVersionRepository fileVersionRepository;
+    @Mock private FolderRepository folderRepository;
+    @Mock private UserRepository userRepository;
+    @Mock private FileShareRepository fileShareRepository;
+    @Mock private S3Service s3Service;
+    @Mock private ActivityLogService activityLogService;
+    @Mock private PlatformTransactionManager transactionManager;
+
+    private FileService fileService;
+    private MultipartUploadService service;
+    private User owner;
+    private User editor;
+    private User viewer;
+
+    @BeforeEach
+    void setUp() {
+        lenient().when(transactionManager.getTransaction(any())).thenAnswer(inv -> new SimpleTransactionStatus());
+        lenient().when(s3Service.getStorageProvider()).thenReturn("s3");
+        lenient().when(s3Service.getUploadMode()).thenReturn("S3_PRESIGNED");
+        lenient().when(s3Service.isS3Mode()).thenReturn(true);
+
+        fileService = new FileService(
+                fileRepository, fileVersionRepository, folderRepository, userRepository,
+                fileShareRepository, s3Service, activityLogService, sessionRepository, partRepository);
+
+        service = new MultipartUploadService(
+                sessionRepository, partRepository, fileRepository, fileVersionRepository,
+                folderRepository, userRepository, fileService, s3Service, activityLogService, transactionManager);
+
+        owner = new User();
+        owner.setId(1L);
+        owner.setName("Owner");
+        owner.setEmail("owner@example.com");
+        owner.setStorageQuotaBytes(10L * 1024 * 1024 * 1024); // 10 GB
+
+        editor = new User();
+        editor.setId(2L);
+        editor.setName("Editor");
+        editor.setEmail("editor@example.com");
+        editor.setStorageQuotaBytes(10L * 1024 * 1024 * 1024);
+
+        viewer = new User();
+        viewer.setId(3L);
+        viewer.setName("Viewer");
+        viewer.setEmail("viewer@example.com");
+        viewer.setStorageQuotaBytes(10L * 1024 * 1024 * 1024);
+    }
+
+    private MultipartInitRequest initRequest(String filename, String contentType, long size, Long folderId) {
+        MultipartInitRequest req = new MultipartInitRequest();
+        req.setFilename(filename);
+        req.setContentType(contentType);
+        req.setSize(size);
+        req.setFolderId(folderId);
+        return req;
+    }
+
+    @Test
+    void initNewFileUpload_acceptsThreeGigabyteVideoAgainstTenGigabyteQuotaWithoutAllocatingBytes() {
+        long threeGb = 3L * 1024L * 1024L * 1024L;
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(owner));
+        when(fileRepository.sumRetainedBytesByOwner(1L)).thenReturn(0L);
+        when(sessionRepository.sumActiveReservedBytesByOwner(eq(1L), any(LocalDateTime.class))).thenReturn(0L);
+        when(s3Service.initiateMultipartUpload(anyString(), eq("video/x-matroska"))).thenReturn("aws-mp-3gb");
+        when(sessionRepository.saveAndFlush(any(MultipartUploadSession.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        MultipartInitResponse resp = service.initNewFileUpload(1L, initRequest("movie-4k.mkv", "", threeGb, null));
+
+        assertEquals("S3_PRESIGNED", resp.getUploadMode());
+        assertEquals(16L * 1024 * 1024, resp.getPartSizeBytes());
+        assertEquals(192, resp.getTotalParts());
+        assertEquals("aws-mp-3gb", resp.getUploadId());
+
+        ArgumentCaptor<MultipartUploadSession> captor = ArgumentCaptor.forClass(MultipartUploadSession.class);
+        verify(sessionRepository).saveAndFlush(captor.capture());
+        assertEquals(threeGb, captor.getValue().getDeclaredSize());
+        assertEquals("video/x-matroska", captor.getValue().getContentType());
+        assertTrue(captor.getValue().isReservedBytesActive());
+        assertEquals(1L, captor.getValue().getQuotaOwner().getId());
+    }
+
+    @Test
+    void initNewFileUpload_supportsAllVideoFormats_andRejectsTooLargeOrDisallowedOrDangerousMime() {
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(owner));
+        when(fileRepository.sumRetainedBytesByOwner(1L)).thenReturn(0L);
+        when(sessionRepository.sumActiveReservedBytesByOwner(eq(1L), any(LocalDateTime.class))).thenReturn(0L);
+        when(s3Service.initiateMultipartUpload(anyString(), anyString())).thenReturn("aws-vid");
+        when(sessionRepository.saveAndFlush(any(MultipartUploadSession.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        for (String name : List.of("a.mkv", "b.mp4", "c.mov", "d.avi", "e.webm")) {
+            assertNotNull(service.initNewFileUpload(1L, initRequest(name, null, 1024L, null)));
+        }
+
+        long overFiveGb = 5L * 1024L * 1024L * 1024L + 1L;
+        assertThrows(InvalidRequestException.class, () ->
+                service.initNewFileUpload(1L, initRequest("huge.mkv", "video/x-matroska", overFiveGb, null)));
+
+        assertThrows(InvalidRequestException.class, () ->
+                service.initNewFileUpload(1L, initRequest("payload.exe", "application/octet-stream", 1024L, null)));
+
+        assertThrows(InvalidRequestException.class, () ->
+                service.initNewFileUpload(1L, initRequest("evil.mkv", "text/html", 1024L, null)));
+    }
+
+    @Test
+    void initNewFileUpload_accountsForActiveQuotaReservations() {
+        long threeGb = 3L * 1024L * 1024L * 1024L;
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(owner));
+        when(fileRepository.sumRetainedBytesByOwner(1L)).thenReturn(5L * 1024L * 1024L * 1024L); // 5 GB stored
+        when(sessionRepository.sumActiveReservedBytesByOwner(eq(1L), any(LocalDateTime.class)))
+                .thenReturn(3L * 1024L * 1024L * 1024L); // 3 GB reserved in active session
+
+        // Remaining quota = 2 GB; another 3 GB request must fail without calling S3
+        assertThrows(StorageQuotaExceededException.class, () ->
+                service.initNewFileUpload(1L, initRequest("next.mp4", "video/mp4", threeGb, null)));
+        verify(s3Service, never()).initiateMultipartUpload(anyString(), any());
+    }
+
+    @Test
+    void initNewVersionUpload_enforcesEditorPermissionAndReservesAgainstFileOwnerQuota() {
+        File target = new File();
+        target.setId(55L);
+        target.setOwner(owner);
+        target.setOriginalName("demo.mp4");
+        target.setS3Key("users/1/folders/root/v1-demo.mp4");
+        target.setChecksum("abc123");
+        target.setCurrentVersion(1);
+
+        FileShare viewerShare = new FileShare();
+        viewerShare.setFile(target);
+        viewerShare.setSharedWith(viewer);
+        viewerShare.setShareType(ShareType.USER);
+        viewerShare.setPermission(SharePermission.VIEWER);
+
+        when(fileRepository.findByIdForUpdate(55L)).thenReturn(Optional.of(target));
+        when(fileRepository.findById(55L)).thenReturn(Optional.of(target));
+        when(fileShareRepository.findByFileIdAndRevokedFalse(55L)).thenReturn(List.of(viewerShare));
+
+        assertThrows(UnauthorizedActionException.class, () ->
+                service.initNewVersionUpload(55L, 3L, initRequest("demo.mp4", "video/mp4", 2048L, null)));
+
+        FileShare editorShare = new FileShare();
+        editorShare.setFile(target);
+        editorShare.setSharedWith(editor);
+        editorShare.setShareType(ShareType.USER);
+        editorShare.setPermission(SharePermission.EDITOR);
+        when(fileShareRepository.findByFileIdAndRevokedFalse(55L)).thenReturn(List.of(editorShare));
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(owner));
+        when(userRepository.findById(2L)).thenReturn(Optional.of(editor));
+        when(fileRepository.sumRetainedBytesByOwner(1L)).thenReturn(0L);
+        when(sessionRepository.sumActiveReservedBytesByOwner(eq(1L), any(LocalDateTime.class))).thenReturn(0L);
+        when(s3Service.initiateMultipartUpload(anyString(), eq("video/mp4"))).thenReturn("aws-ver-2");
+        when(sessionRepository.saveAndFlush(any(MultipartUploadSession.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        MultipartInitResponse resp = service.initNewVersionUpload(55L, 2L, initRequest("demo.mp4", "video/mp4", 2048L, null));
+        assertNotEquals(target.getS3Key(), resp.getObjectKey());
+
+        ArgumentCaptor<MultipartUploadSession> captor = ArgumentCaptor.forClass(MultipartUploadSession.class);
+        verify(sessionRepository).saveAndFlush(captor.capture());
+        assertEquals(2L, captor.getValue().getOwner().getId());
+        assertEquals(1L, captor.getValue().getQuotaOwner().getId());
+    }
+
+    @Test
+    void generatePartUrls_rejectsWrongOwnerExpiredSessionOrBadPartNumber() {
+        MultipartUploadSession session = new MultipartUploadSession();
+        session.setId(10L);
+        session.setSessionId("sess-1");
+        session.setOwner(owner);
+        session.setQuotaOwner(owner);
+        session.setS3Key("users/1/k.mkv");
+        session.setS3UploadId("up-1");
+        session.setTotalParts(3);
+        session.setStatus(MultipartUploadStatus.INITIATED);
+        session.setExpiresAt(LocalDateTime.now().plusHours(1));
+
+        MultipartPartUrlsRequest req = new MultipartPartUrlsRequest();
+        req.setPartNumbers(List.of(1, 2));
+
+        // Foreign user -> 404
+        when(sessionRepository.findBySessionIdAndOwnerIdForUpdate("sess-1", 99L)).thenReturn(Optional.empty());
+        when(sessionRepository.findBySessionIdAndOwnerId("sess-1", 99L)).thenReturn(Optional.empty());
+        assertThrows(ResourceNotFoundException.class, () -> service.generatePartUrls("sess-1", 99L, req));
+
+        // Out of range part number -> 400
+        when(sessionRepository.findBySessionIdAndOwnerIdForUpdate("sess-1", 1L)).thenReturn(Optional.of(session));
+        MultipartPartUrlsRequest badPartReq = new MultipartPartUrlsRequest();
+        badPartReq.setPartNumbers(List.of(4));
+        assertThrows(InvalidRequestException.class, () -> service.generatePartUrls("sess-1", 1L, badPartReq));
+
+        // Expired session -> marks EXPIRED, releases quota reservation, aborts S3
+        session.setExpiresAt(LocalDateTime.now().minusMinutes(5));
+        assertThrows(InvalidRequestException.class, () -> service.generatePartUrls("sess-1", 1L, req));
+        assertEquals(MultipartUploadStatus.EXPIRED, session.getStatus());
+        assertFalse(session.isReservedBytesActive());
+        verify(s3Service).abortMultipartUpload("users/1/k.mkv", "up-1");
+    }
+
+    @Test
+    void completeUpload_cleansUpStorageAndReleasesQuotaOnStorageOrMetadataFailure() {
+        MultipartUploadSession session = new MultipartUploadSession();
+        session.setId(11L);
+        session.setSessionId("sess-fail");
+        session.setOwner(owner);
+        session.setQuotaOwner(owner);
+        session.setS3Key("users/1/fail.mkv");
+        session.setS3UploadId("up-fail");
+        session.setOriginalName("fail.mkv");
+        session.setContentType("video/x-matroska");
+        session.setDeclaredSize(1024L);
+        session.setTotalParts(1);
+        session.setStatus(MultipartUploadStatus.IN_PROGRESS);
+        session.setReservedBytesActive(true);
+        session.setExpiresAt(LocalDateTime.now().plusHours(1));
+
+        MultipartCompleteRequest.CompletedPartDto partDto = new MultipartCompleteRequest.CompletedPartDto();
+        partDto.setPartNumber(1);
+        partDto.setETag("\"e1\"");
+        MultipartCompleteRequest req = new MultipartCompleteRequest();
+        req.setParts(List.of(partDto));
+
+        when(sessionRepository.findBySessionIdAndOwnerIdForUpdate("sess-fail", 1L)).thenReturn(Optional.of(session));
+        when(sessionRepository.findById(11L)).thenReturn(Optional.of(session));
+
+        // 1. Storage failure -> aborts multipart and marks FAILED
+        when(s3Service.completeMultipartUpload(anyString(), anyString(), anyLong(), anyList(), any()))
+                .thenThrow(new StorageException("S3 down"));
+
+        assertThrows(StorageException.class, () -> service.completeUpload("sess-fail", 1L, req));
+        assertEquals(MultipartUploadStatus.FAILED, session.getStatus());
+        assertFalse(session.isReservedBytesActive());
+        verify(s3Service).abortMultipartUpload("users/1/fail.mkv", "up-fail");
+
+        // 2. DB failure after S3 complete -> deletes completed S3 object and marks FAILED
+        session.setStatus(MultipartUploadStatus.IN_PROGRESS);
+        session.setReservedBytesActive(true);
+        String sha = FileUtils.sha256Hex("abc".getBytes(StandardCharsets.UTF_8));
+        doReturn(new S3Service.CompletedMultipartResult("ver-1", 1024L, sha))
+                .when(s3Service).completeMultipartUpload(anyString(), anyString(), anyLong(), anyList(), any());
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(owner));
+        when(fileRepository.findFirstByOwnerIdAndChecksumAndDeletedFalse(1L, sha)).thenReturn(Optional.empty());
+        when(fileRepository.saveAndFlush(any(File.class))).thenThrow(new DataIntegrityViolationException("db error"));
+
+        assertThrows(DataIntegrityViolationException.class, () -> service.completeUpload("sess-fail", 1L, req));
+        verify(s3Service).deleteObject("users/1/fail.mkv");
+        assertEquals(MultipartUploadStatus.FAILED, session.getStatus());
+        assertFalse(session.isReservedBytesActive());
+    }
+
+    @Test
+    void cleanupExpiredSessions_abortsS3AndReleasesQuotaReservations() {
+        MultipartUploadSession expired1 = new MultipartUploadSession();
+        expired1.setId(101L);
+        expired1.setSessionId("exp-1");
+        expired1.setS3Key("users/1/exp1.mp4");
+        expired1.setS3UploadId("up-exp1");
+        expired1.setReservedBytesActive(true);
+        expired1.setStatus(MultipartUploadStatus.IN_PROGRESS);
+        expired1.setExpiresAt(LocalDateTime.now().minusMinutes(1));
+
+        when(sessionRepository.findExpiredActiveSessions(any(LocalDateTime.class))).thenReturn(List.of(expired1));
+        when(sessionRepository.findById(101L)).thenReturn(Optional.of(expired1));
+
+        int count = service.cleanupExpiredSessions();
+        assertEquals(1, count);
+        assertEquals(MultipartUploadStatus.EXPIRED, expired1.getStatus());
+        assertFalse(expired1.isReservedBytesActive());
+        verify(s3Service).abortMultipartUpload("users/1/exp1.mp4", "up-exp1");
+        verify(partRepository).deleteBySessionId(101L);
+    }
+}

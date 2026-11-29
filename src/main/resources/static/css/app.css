@@ -621,6 +621,17 @@ button.small.btn-perm-delete:hover {
     margin-bottom: 6px;
 }
 
+.upload-progress-sub {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+}
+
 .upload-feedback {
     margin-top: 12px;
     font-size: 13.5px;
@@ -868,6 +879,7 @@ button.small.btn-perm-delete:hover {
 .ft-pdf { background: rgba(248, 113, 113, 0.16); color: #FCA5A5; }
 .ft-doc { background: rgba(100, 124, 255, 0.18); color: #B5C3FF; }
 .ft-img { background: rgba(67, 201, 213, 0.16); color: #7EE4ED; }
+.ft-vid { background: rgba(167, 139, 250, 0.18); color: #DDD6FE; }
 .ft-zip { background: rgba(251, 191, 36, 0.16); color: #FDE68A; }
 .ft-txt { background: rgba(52, 211, 153, 0.15); color: #A7F3D0; }
 .ft-other { background: rgba(154, 168, 199, 0.16); color: var(--text-muted); }

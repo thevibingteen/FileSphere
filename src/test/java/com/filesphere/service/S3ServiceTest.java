@@ -1,0 +1,254 @@
+package com.filesphere.service;
+
+import com.filesphere.exception.InvalidRequestException;
+import com.filesphere.exception.StorageException;
+import com.filesphere.util.FileUtils;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.core.exception.SdkClientException;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.http.AbortableInputStream;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.*;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
+import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignRequest;
+import software.amazon.awssdk.services.s3.presigner.model.PresignedGetObjectRequest;
+import software.amazon.awssdk.services.s3.presigner.model.PresignedUploadPartRequest;
+import software.amazon.awssdk.services.s3.presigner.model.UploadPartPresignRequest;
+
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Base64;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class S3ServiceTest {
+
+    private static final String TEST_AES_KEY = Base64.getEncoder().encodeToString(
+            "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.UTF_8));
+
+    @Mock private S3Client s3Client;
+    @Mock private S3Presigner s3Presigner;
+
+    @TempDir
+    Path tempDir;
+
+    private S3Service createS3Service(String kmsKeyId) {
+        return new S3Service(s3Client, s3Presigner, "s3", "filesphere-test-bucket", kmsKeyId, tempDir.toString(), null);
+    }
+
+    private S3Service createLocalService() {
+        return new S3Service(null, null, "local", "", "", tempDir.toString(), TEST_AES_KEY);
+    }
+
+    @Test
+    void constructor_validatesConfigurationAndRequiredBeans() {
+        assertThrows(IllegalStateException.class, () ->
+                new S3Service(s3Client, s3Presigner, "s3", "", "", tempDir.toString(), null));
+        assertThrows(IllegalStateException.class, () ->
+                new S3Service(null, s3Presigner, "s3", "bucket", "", tempDir.toString(), null));
+        assertThrows(IllegalStateException.class, () ->
+                new S3Service(null, null, "gcs", "", "", tempDir.toString(), null));
+    }
+
+    @Test
+    void s3UploadObject_usesSseAes256MetadataAndReturnsVersionId() {
+        S3Service service = createS3Service("");
+        byte[] payload = "hello s3".getBytes(StandardCharsets.UTF_8);
+
+        when(s3Client.putObject(any(PutObjectRequest.class), any(RequestBody.class)))
+                .thenReturn(PutObjectResponse.builder().versionId("v-123").eTag("\"etag1\"").build());
+
+        String result = service.uploadObject("users/1/folders/root/a.txt", payload, "text/plain");
+        assertEquals("v-123", result);
+        assertEquals("S3_PRESIGNED", service.getUploadMode());
+        assertEquals("s3", service.getStorageProvider());
+
+        ArgumentCaptor<PutObjectRequest> reqCaptor = ArgumentCaptor.forClass(PutObjectRequest.class);
+        verify(s3Client).putObject(reqCaptor.capture(), any(RequestBody.class));
+        PutObjectRequest req = reqCaptor.getValue();
+        assertEquals("filesphere-test-bucket", req.bucket());
+        assertEquals("users/1/folders/root/a.txt", req.key());
+        assertEquals("text/plain", req.contentType());
+        assertEquals(ServerSideEncryption.AES256, req.serverSideEncryption());
+        assertEquals("true", req.metadata().get("filesphere-managed"));
+    }
+
+    @Test
+    void s3UploadObject_withKmsKeyUsesAwsKms_andSdkFailureMapsToStorageException() {
+        S3Service service = createS3Service("arn:aws:kms:ap-south-1:111122223333:key/abc");
+        when(s3Client.putObject(any(PutObjectRequest.class), any(RequestBody.class)))
+                .thenReturn(PutObjectResponse.builder().eTag("\"etag-no-version\"").build());
+
+        String result = service.uploadObject("k.bin", new byte[]{1, 2, 3}, "application/octet-stream");
+        assertEquals("etag-no-version", result);
+
+        ArgumentCaptor<PutObjectRequest> reqCaptor = ArgumentCaptor.forClass(PutObjectRequest.class);
+        verify(s3Client).putObject(reqCaptor.capture(), any(RequestBody.class));
+        assertEquals(ServerSideEncryption.AWS_KMS, reqCaptor.getValue().serverSideEncryption());
+        assertEquals("arn:aws:kms:ap-south-1:111122223333:key/abc", reqCaptor.getValue().ssekmsKeyId());
+
+        when(s3Client.putObject(any(PutObjectRequest.class), any(RequestBody.class)))
+                .thenThrow(SdkClientException.create("network down"));
+        assertThrows(StorageException.class, () -> service.uploadObject("k2", new byte[]{1}, "text/plain"));
+    }
+
+    @Test
+    void s3GetStreamDeleteAndPresignedUrlsWorkWithMockedSdk() throws Exception {
+        S3Service service = createS3Service("");
+        byte[] content = "video-stream-bytes".getBytes(StandardCharsets.UTF_8);
+
+        ResponseInputStream<GetObjectResponse> s3Stream = new ResponseInputStream<>(
+                GetObjectResponse.builder().build(),
+                AbortableInputStream.create(new ByteArrayInputStream(content)));
+        when(s3Client.getObject(any(GetObjectRequest.class))).thenReturn(s3Stream);
+
+        try (InputStream in = service.getObjectStream("users/1/movie.mkv")) {
+            assertArrayEquals(content, in.readAllBytes());
+        }
+
+        PresignedGetObjectRequest presignedGet = mock(PresignedGetObjectRequest.class);
+        when(presignedGet.url()).thenReturn(URI.create("https://filesphere-test-bucket.s3.amazonaws.com/k?X-Amz-Signature=ok").toURL());
+        when(s3Presigner.presignGetObject(any(GetObjectPresignRequest.class))).thenReturn(presignedGet);
+
+        String dlUrl = service.generatePresignedDownloadUrl("users/1/movie.mkv", Duration.ofMinutes(10), "my movie.mkv");
+        assertTrue(dlUrl.startsWith("https://filesphere-test-bucket.s3.amazonaws.com/"));
+
+        ArgumentCaptor<GetObjectPresignRequest> getPresignCaptor = ArgumentCaptor.forClass(GetObjectPresignRequest.class);
+        verify(s3Presigner).presignGetObject(getPresignCaptor.capture());
+        assertTrue(getPresignCaptor.getValue().getObjectRequest().responseContentDisposition().contains("attachment"));
+        assertEquals(Duration.ofMinutes(10), getPresignCaptor.getValue().signatureDuration());
+
+        service.deleteObject("users/1/movie.mkv");
+        verify(s3Client).deleteObject(any(DeleteObjectRequest.class));
+    }
+
+    @Test
+    void s3MultipartInitPartUrlCompleteAndAbortLifecycle() throws Exception {
+        S3Service service = createS3Service("");
+        byte[] fullPayload = "part-one-and-part-two-payload".getBytes(StandardCharsets.UTF_8);
+        String expectedSha = FileUtils.sha256Hex(fullPayload);
+
+        when(s3Client.createMultipartUpload(any(CreateMultipartUploadRequest.class)))
+                .thenReturn(CreateMultipartUploadResponse.builder().uploadId("aws-up-42").build());
+        String uploadId = service.initiateMultipartUpload("users/1/clip.mp4", "video/mp4");
+        assertEquals("aws-up-42", uploadId);
+
+        PresignedUploadPartRequest presignedPart = mock(PresignedUploadPartRequest.class);
+        when(presignedPart.url()).thenReturn(URI.create("https://filesphere-test-bucket.s3.amazonaws.com/clip.mp4?partNumber=2").toURL());
+        when(s3Presigner.presignUploadPart(any(UploadPartPresignRequest.class))).thenReturn(presignedPart);
+        String partUrl = service.generatePresignedPartUploadUrl("users/1/clip.mp4", "aws-up-42", 2, Duration.ofMinutes(15));
+        assertTrue(partUrl.contains("partNumber=2"));
+
+        when(s3Client.completeMultipartUpload(any(CompleteMultipartUploadRequest.class)))
+                .thenReturn(CompleteMultipartUploadResponse.builder().versionId("s3-ver-99").eTag("\"final\"").build());
+        when(s3Client.headObject(any(HeadObjectRequest.class)))
+                .thenReturn(HeadObjectResponse.builder().contentLength((long) fullPayload.length).versionId("s3-ver-99").build());
+        when(s3Client.getObject(any(GetObjectRequest.class)))
+                .thenReturn(new ResponseInputStream<>(
+                        GetObjectResponse.builder().build(),
+                        AbortableInputStream.create(new ByteArrayInputStream(fullPayload))));
+
+        S3Service.CompletedMultipartResult completed = service.completeMultipartUpload(
+                "users/1/clip.mp4",
+                "aws-up-42",
+                fullPayload.length,
+                List.of(
+                        new S3Service.CompletedPartInfo(2, "\"etag2\""),
+                        new S3Service.CompletedPartInfo(1, "\"etag1\"")),
+                expectedSha);
+
+        assertEquals("s3-ver-99", completed.versionId());
+        assertEquals(fullPayload.length, completed.sizeBytes());
+        assertEquals(expectedSha, completed.checksum());
+
+        ArgumentCaptor<CompleteMultipartUploadRequest> compCaptor = ArgumentCaptor.forClass(CompleteMultipartUploadRequest.class);
+        verify(s3Client).completeMultipartUpload(compCaptor.capture());
+        List<CompletedPart> sdkParts = compCaptor.getValue().multipartUpload().parts();
+        assertEquals(1, sdkParts.get(0).partNumber());
+        assertEquals(2, sdkParts.get(1).partNumber());
+
+        // Abort handles 404 idempotently
+        AwsServiceException notFound = S3Exception.builder().statusCode(404).message("NoSuchUpload").build();
+        when(s3Client.abortMultipartUpload(any(AbortMultipartUploadRequest.class))).thenThrow(notFound);
+        assertDoesNotThrow(() -> service.abortMultipartUpload("users/1/clip.mp4", "aws-up-42"));
+    }
+
+    @Test
+    void s3CompleteMultipart_sizeOrChecksumMismatchDeletesObjectAndThrows() {
+        S3Service service = createS3Service("");
+        when(s3Client.completeMultipartUpload(any(CompleteMultipartUploadRequest.class)))
+                .thenReturn(CompleteMultipartUploadResponse.builder().versionId("v1").build());
+        when(s3Client.headObject(any(HeadObjectRequest.class)))
+                .thenReturn(HeadObjectResponse.builder().contentLength(999L).build());
+
+        assertThrows(InvalidRequestException.class, () -> service.completeMultipartUpload(
+                "users/1/bad.mkv",
+                "up-1",
+                123L,
+                List.of(new S3Service.CompletedPartInfo(1, "\"e1\"")),
+                null));
+        verify(s3Client).deleteObject(any(DeleteObjectRequest.class));
+    }
+
+    @Test
+    void localMode_encryptedMultipartUploadStreamsAssembleVerifyAndDecryptCleanly() throws Exception {
+        S3Service service = createLocalService();
+        assertEquals("SERVER_CHUNKED", service.getUploadMode());
+        assertThrows(UnsupportedOperationException.class, () ->
+                service.generatePresignedDownloadUrl("k", Duration.ofMinutes(5), "f.mkv"));
+
+        byte[] part1 = "FIRST-CHUNK-DATA-".getBytes(StandardCharsets.UTF_8);
+        byte[] part2 = "SECOND-CHUNK-DATA-".getBytes(StandardCharsets.UTF_8);
+        byte[] part3 = "END".getBytes(StandardCharsets.UTF_8);
+        byte[] combined = ("FIRST-CHUNK-DATA-SECOND-CHUNK-DATA-END").getBytes(StandardCharsets.UTF_8);
+
+        String key = "users/9/folders/root/video-demo.mkv";
+        String uploadId = service.initiateMultipartUpload(key, "video/x-matroska");
+
+        var r1 = service.uploadLocalMultipartPart(uploadId, 1, new ByteArrayInputStream(part1));
+        var r2 = service.uploadLocalMultipartPart(uploadId, 2, new ByteArrayInputStream(part2));
+        var r3 = service.uploadLocalMultipartPart(uploadId, 3, new ByteArrayInputStream(part3));
+
+        S3Service.CompletedMultipartResult completed = service.completeMultipartUpload(
+                key,
+                uploadId,
+                combined.length,
+                List.of(
+                        new S3Service.CompletedPartInfo(1, r1.eTag()),
+                        new S3Service.CompletedPartInfo(2, r2.eTag()),
+                        new S3Service.CompletedPartInfo(3, r3.eTag())),
+                FileUtils.sha256Hex(combined));
+
+        assertEquals(combined.length, completed.sizeBytes());
+        assertEquals(FileUtils.sha256Hex(combined), completed.checksum());
+        assertFalse(Files.exists(tempDir.resolve(".multipart").resolve(uploadId)));
+
+        byte[] onDisk = Files.readAllBytes(tempDir.resolve(key));
+        assertTrue(onDisk.length > combined.length);
+        assertEquals("CVLT1", new String(onDisk, 0, 5, StandardCharsets.US_ASCII));
+
+        try (InputStream decrypted = service.getObjectStream(key)) {
+            assertArrayEquals(combined, decrypted.readAllBytes());
+        }
+
+        // Tamper detection / wrong uploadId
+        assertThrows(StorageException.class, () ->
+                service.uploadLocalMultipartPart("../escape", 1, new ByteArrayInputStream(part1)));
+    }
+}

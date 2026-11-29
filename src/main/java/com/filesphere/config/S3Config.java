@@ -6,39 +6,48 @@ import org.springframework.context.annotation.Configuration;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.S3ClientBuilder;
+import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
+import java.net.URI;
+
 /**
- * Creates the two AWS objects our app needs to talk to S3.
- *
- * SECURITY NOTE: Notice there is NO access key or secret key anywhere in
- * this file. DefaultCredentialsProvider automatically looks for
- * credentials in this order:
- *   1. Environment variables: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
- *   2. Your local ~/.aws/credentials file (created by `aws configure`)
- *   3. An IAM role attached to the EC2/ECS instance, if running on AWS
- * This means the exact same code works securely on your laptop AND in
- * production without ever touching source code.
+ * Configures the AWS SDK v2 S3Client and S3Presigner using the standard
+ * credential provider chain (IAM roles, environment variables, or AWS profile).
  */
 @Configuration
 public class S3Config {
 
-    @Value("${aws.region}")
+    @Value("${aws.region:ap-south-1}")
     private String region;
+
+    @Value("${aws.s3.endpoint-override:}")
+    private String endpointOverride;
 
     @Bean
     public S3Client s3Client() {
-        return S3Client.builder()
+        S3ClientBuilder builder = S3Client.builder()
                 .region(Region.of(region))
-                .credentialsProvider(DefaultCredentialsProvider.create())
-                .build();
+                .credentialsProvider(DefaultCredentialsProvider.create());
+
+        if (endpointOverride != null && !endpointOverride.isBlank()) {
+            builder.endpointOverride(URI.create(endpointOverride.trim()))
+                    .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build());
+        }
+        return builder.build();
     }
 
     @Bean
     public S3Presigner s3Presigner() {
-        return S3Presigner.builder()
+        S3Presigner.Builder builder = S3Presigner.builder()
                 .region(Region.of(region))
-                .credentialsProvider(DefaultCredentialsProvider.create())
-                .build();
+                .credentialsProvider(DefaultCredentialsProvider.create());
+
+        if (endpointOverride != null && !endpointOverride.isBlank()) {
+            builder.endpointOverride(URI.create(endpointOverride.trim()))
+                    .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build());
+        }
+        return builder.build();
     }
 }
