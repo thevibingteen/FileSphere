@@ -67,6 +67,12 @@ public class MultipartUploadService {
     @Value("${app.upload.finalization-stale-seconds:120}")
     private long finalizationStaleSeconds = 120L;
 
+    @Value("${app.upload.max-concurrent-small-uploads:2}")
+    private int maxConcurrentSmallUploads = 2;
+
+    @Value("${app.upload.max-concurrent-large-uploads:1}")
+    private int maxConcurrentLargeUploads = 1;
+
     @Autowired
     public MultipartUploadService(MultipartUploadSessionRepository sessionRepository,
                                   MultipartUploadPartRepository partRepository,
@@ -109,13 +115,38 @@ public class MultipartUploadService {
 
     @Transactional(readOnly = true)
     public UploadConfigResponse getUploadConfig() {
+        return getUploadConfig(null);
+    }
+
+    @Transactional(readOnly = true)
+    public UploadConfigResponse getUploadConfig(Long ownerId) {
+        long quota = 0L;
+        long used = 0L;
+        long reserved = 0L;
+        long remaining = 0L;
+        if (ownerId != null) {
+            User owner = userRepository.findById(ownerId).orElse(null);
+            if (owner != null) {
+                quota = owner.getStorageQuotaBytes();
+                used = fileRepository.sumRetainedBytesByOwner(ownerId);
+                reserved = sessionRepository.sumActiveReservedBytesByOwner(ownerId, LocalDateTime.now());
+                remaining = Math.max(0L, quota - used - reserved);
+            }
+        }
         return new UploadConfigResponse(
                 s3Service.getStorageProvider(),
                 s3Service.getUploadMode(),
                 fileService.getMaxProxyUploadBytes(),
                 fileService.getMaxMultipartFileSizeBytes(),
                 resolvePartSizeBytes(),
-                fileService.getAllowedExtensionsList()
+                fileService.getAllowedExtensionsList(),
+                quota,
+                used,
+                reserved,
+                remaining,
+                Math.max(1, maxConcurrentSmallUploads),
+                Math.max(1, maxConcurrentLargeUploads),
+                3
         );
     }
 
@@ -162,6 +193,34 @@ public class MultipartUploadService {
         long declaredSize = request.getSize();
         fileService.validateMultipartDeclaredSize(declaredSize);
 
+        String normalizedClientUploadId = (request.getClientUploadId() != null && !request.getClientUploadId().isBlank())
+                ? request.getClientUploadId().trim()
+                : null;
+        LocalDateTime now = LocalDateTime.now();
+        if (normalizedClientUploadId != null) {
+            List<MultipartUploadSession> existingActive = sessionRepository.findActiveByOwnerAndClientUploadId(
+                    sessionOwner.getId(), normalizedClientUploadId, now);
+            if (!existingActive.isEmpty()) {
+                MultipartUploadSession existing = existingActive.get(0);
+                boolean sameTarget = Objects.equals(
+                        targetFile != null ? targetFile.getId() : null,
+                        existing.getTargetFile() != null ? existing.getTargetFile().getId() : null);
+                if (sameTarget
+                        && Objects.equals(existing.getDeclaredSize(), declaredSize)
+                        && cleanName.equals(existing.getOriginalName())) {
+                    return new MultipartInitResponse(
+                            existing.getSessionId(),
+                            existing.getS3UploadId(),
+                            existing.getS3Key(),
+                            s3Service.getUploadMode(),
+                            existing.getPartSizeBytes(),
+                            existing.getTotalParts(),
+                            existing.getExpiresAt()
+                    );
+                }
+            }
+        }
+
         String safeContentType = FileUtils.resolveSafeContentType(cleanName, request.getContentType());
         String expectedChecksum = normalizeOptionalChecksum(request.getExpectedChecksum());
 
@@ -186,9 +245,9 @@ public class MultipartUploadService {
         String s3UploadId = s3Service.initiateMultipartUpload(s3Key, safeContentType);
 
         try {
-            LocalDateTime now = LocalDateTime.now();
             MultipartUploadSession session = new MultipartUploadSession();
             session.setSessionId(UUID.randomUUID().toString());
+            session.setClientUploadId(normalizedClientUploadId);
             session.setOwner(sessionOwner);
             session.setQuotaOwner(quotaOwner);
             session.setTargetFile(targetFile);

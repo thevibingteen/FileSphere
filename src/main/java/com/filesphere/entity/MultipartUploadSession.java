@@ -16,7 +16,8 @@ import java.time.LocalDateTime;
         @Index(name = "idx_mp_owner_status", columnList = "owner_id, status"),
         @Index(name = "idx_mp_quota_status", columnList = "quota_owner_id, status"),
         @Index(name = "idx_mp_expires_at", columnList = "expires_at"),
-        @Index(name = "idx_mp_s3_key", columnList = "s3_key", unique = true)
+        @Index(name = "idx_mp_s3_key", columnList = "s3_key", unique = true),
+        @Index(name = "idx_mp_owner_client_upload", columnList = "owner_id, client_upload_id")
 })
 public class MultipartUploadSession {
 
@@ -26,6 +27,9 @@ public class MultipartUploadSession {
 
     @Column(name = "session_id", nullable = false, unique = true, length = 64)
     private String sessionId;
+
+    @Column(name = "client_upload_id", length = 100)
+    private String clientUploadId;
 
     @ManyToOne(fetch = FetchType.LAZY, optional = false)
     @JoinColumn(name = "owner_id", nullable = false)
@@ -361,5 +365,13 @@ public class MultipartUploadSession {
 
     public void setFinalizedVersionId(String finalizedVersionId) {
         this.finalizedVersionId = finalizedVersionId;
+    }
+
+    public String getClientUploadId() {
+        return clientUploadId;
+    }
+
+    public void setClientUploadId(String clientUploadId) {
+        this.clientUploadId = clientUploadId;
     }
 }

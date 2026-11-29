@@ -17,6 +17,17 @@ public interface MultipartUploadSessionRepository extends JpaRepository<Multipar
 
     Optional<MultipartUploadSession> findByS3Key(String s3Key);
 
+    @Query("select s from MultipartUploadSession s where s.owner.id = :ownerId and s.clientUploadId = :clientUploadId " +
+           "and ((s.status in (com.filesphere.entity.MultipartUploadStatus.INITIATED, " +
+           "com.filesphere.entity.MultipartUploadStatus.IN_PROGRESS, " +
+           "com.filesphere.entity.MultipartUploadStatus.PAUSED) and s.expiresAt > :now) " +
+           "or s.status in (com.filesphere.entity.MultipartUploadStatus.COMPLETING, " +
+           "com.filesphere.entity.MultipartUploadStatus.FAILED_RETRYABLE)) " +
+           "order by s.createdAt desc")
+    List<MultipartUploadSession> findActiveByOwnerAndClientUploadId(@Param("ownerId") Long ownerId,
+                                                                    @Param("clientUploadId") String clientUploadId,
+                                                                    @Param("now") LocalDateTime now);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select s from MultipartUploadSession s where s.id = :id")
     Optional<MultipartUploadSession> findByIdForUpdate(@Param("id") Long id);

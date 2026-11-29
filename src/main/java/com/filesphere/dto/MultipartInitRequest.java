@@ -26,6 +26,9 @@ public class MultipartInitRequest {
     @Min(value = 0, message = "fileLastModified must be non-negative")
     private Long fileLastModified;
 
+    @Size(max = 100, message = "clientUploadId must be at most 100 characters")
+    private String clientUploadId;
+
     public String getFilename() {
         return filename;
     }
@@ -72,5 +75,13 @@ public class MultipartInitRequest {
 
     public void setFileLastModified(Long fileLastModified) {
         this.fileLastModified = fileLastModified;
+    }
+
+    public String getClientUploadId() {
+        return clientUploadId;
+    }
+
+    public void setClientUploadId(String clientUploadId) {
+        this.clientUploadId = clientUploadId;
     }
 }

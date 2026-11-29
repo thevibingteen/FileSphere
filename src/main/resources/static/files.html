@@ -22,12 +22,12 @@
 
                 <section class="upload-box" aria-label="Upload workspace">
                     <div class="upload-header">
-                        <h2>Upload a file</h2>
-                        <span class="upload-formats" id="upload-formats-label">Supported types: pdf, doc, docx, txt, jpg, jpeg, png, zip, mkv, mp4, mov, avi, webm (supports large files up to 5 GB)</span>
+                        <h2>Upload files</h2>
+                        <span class="upload-formats" id="upload-formats-label">Supported types: loading upload configuration...</span>
                     </div>
 
                     <div class="drop-zone" id="drop-zone">
-                        <input type="file" id="file-input" class="sr-only" />
+                        <input type="file" id="file-input" class="sr-only" multiple />
                         <div class="drop-zone-left">
                             <span class="drop-zone-icon" aria-hidden="true">
                                 <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -37,8 +37,8 @@
                                 </svg>
                             </span>
                             <div>
-                                <div class="drop-zone-title">Drag and drop a file here, or browse from your computer</div>
-                                <div class="drop-zone-sub">Uploads into the folder currently open below</div>
+                                <div class="drop-zone-title">Drag and drop files here, or browse multiple files from your computer</div>
+                                <div class="drop-zone-sub">Uploads into the folder currently open below • Bounded multi-file queue survives navigation</div>
                             </div>
                         </div>
 
@@ -48,29 +48,24 @@
                         </div>
                     </div>
 
-                    <div id="selected-file-bar" class="selected-file-bar hidden">
-                        <div class="selected-file-info">
-                            <span class="badge teal">Selected</span>
-                            <span id="selected-file-name" class="selected-file-name"></span>
-                            <span id="selected-file-size" class="selected-file-size"></span>
-                        </div>
-                        <button type="button" id="clear-file-btn" class="small">Clear</button>
-                    </div>
-
-                    <div id="upload-progress-wrap" class="upload-progress-wrap hidden">
-                        <div class="upload-progress-meta">
-                            <span id="upload-progress-label">Uploading...</span>
-                            <span id="upload-progress-pct">0%</span>
-                        </div>
-                        <div class="bar-outer"><div class="bar-inner" id="upload-progress-bar"></div></div>
-                        <div class="upload-progress-sub">
-                            <span id="upload-progress-speed"></span>
-                            <div class="upload-progress-actions">
-                                <button type="button" id="pause-upload-btn" class="small btn-secondary hidden">Pause</button>
-                                <button type="button" id="cancel-upload-btn" class="small btn-delete hidden">Cancel upload</button>
+                    <div id="selected-file-bar" class="selection-panel hidden" aria-label="Selected files pending upload">
+                        <div class="selection-panel-header">
+                            <div class="selection-panel-meta">
+                                <span class="badge teal" id="selected-count-badge">0 selected</span>
+                                <span id="selected-file-name" class="selected-file-name"></span>
+                                <span id="selected-file-size" class="selected-file-size"></span>
+                                <span id="selected-quota-summary" class="selected-quota-summary"></span>
+                            </div>
+                            <div class="selection-panel-actions">
+                                <button type="button" id="add-more-files-btn" class="small btn-secondary">+ Add more</button>
+                                <button type="button" id="clear-file-btn" class="small btn-secondary">Clear selection</button>
+                                <button type="button" id="start-queue-btn" class="small btn-primary">Start upload</button>
                             </div>
                         </div>
+                        <div id="selected-files-list" class="selected-files-list"></div>
                     </div>
+
+                    <div id="upload-queue-center" class="upload-queue-center hidden" aria-label="Upload queue center"></div>
 
                     <div id="upload-message" class="upload-feedback" role="status"></div>
                 </section>

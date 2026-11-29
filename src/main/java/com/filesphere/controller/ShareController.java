@@ -7,12 +7,18 @@ import com.filesphere.exception.InvalidRequestException;
 import com.filesphere.security.CustomUserDetails;
 import com.filesphere.service.FileShareService;
 import jakarta.validation.Valid;
+import org.springframework.core.io.InputStreamResource;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.InvalidMediaTypeException;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
@@ -36,6 +42,10 @@ public class ShareController {
         ShareResponse response;
 
         if ("LINK".equalsIgnoreCase(request.getShareType())) {
+            if (request.getPermission() != null && !request.getPermission().isBlank()
+                    && !"VIEWER".equalsIgnoreCase(request.getPermission().trim())) {
+                throw new InvalidRequestException("Public share links only support VIEWER permission.");
+            }
             response = fileShareService.createShareLink(id, principal.getId(), request.getExpiryMinutes());
 
         } else if ("USER".equalsIgnoreCase(request.getShareType())) {
@@ -84,18 +94,34 @@ public class ShareController {
     }
 
     // GET /api/shared/links/{token}
-    // Auth required: NO -- this is intentionally public. Security comes
-    // from the token itself being long/random/unguessable and checked
-    // for expiry/revocation every time (see SecurityConfig permitAll list).
-    // Redirects (302) straight to a freshly-generated, short-lived S3
-    // presigned URL, so pasting this link in a browser just downloads
-    // the file, like a real share link should.
+    // Auth required: NO -- validates unrevoked, unexpired, non-deleted target file every time.
+    // In S3 mode redirects (302) to a short-lived S3 presigned URL; in local dev mode streams
+    // the decrypted attachment directly so public share links work seamlessly in both modes.
     @GetMapping("/api/shared/links/{token}")
-    public ResponseEntity<Void> openShareLink(@PathVariable String token) {
-        Map<String, Object> result = fileShareService.resolveShareLink(token);
-        String downloadUrl = (String) result.get("downloadUrl");
-        return ResponseEntity.status(HttpStatus.FOUND)
-                .location(URI.create(downloadUrl))
-                .build();
+    public ResponseEntity<?> openShareLink(@PathVariable String token) {
+        try {
+            Map<String, Object> result = fileShareService.resolveShareLink(token);
+            String downloadUrl = (String) result.get("downloadUrl");
+            return ResponseEntity.status(HttpStatus.FOUND)
+                    .location(URI.create(downloadUrl))
+                    .build();
+        } catch (UnsupportedOperationException localModeFallback) {
+            FileShareService.ResolvedShareStream localStream = fileShareService.openShareLinkStream(token);
+            MediaType mediaType = MediaType.APPLICATION_OCTET_STREAM;
+            if (localStream.contentType() != null) {
+                try {
+                    mediaType = MediaType.parseMediaType(localStream.contentType());
+                } catch (InvalidMediaTypeException ignored) {
+                    // Use default binary stream media type.
+                }
+            }
+            return ResponseEntity.ok()
+                    .contentType(mediaType)
+                    .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
+                            .filename(localStream.fileName(), StandardCharsets.UTF_8).build().toString())
+                    .header("X-Content-Type-Options", "nosniff")
+                    .contentLength(localStream.sizeBytes())
+                    .body(new InputStreamResource(localStream.stream()));
+        }
     }
 }

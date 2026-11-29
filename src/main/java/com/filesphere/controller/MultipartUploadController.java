@@ -26,8 +26,10 @@ public class MultipartUploadController {
     }
 
     @GetMapping("/upload-config")
-    public ResponseEntity<UploadConfigResponse> getUploadConfig() {
-        return ResponseEntity.ok(multipartUploadService.getUploadConfig());
+    public ResponseEntity<UploadConfigResponse> getUploadConfig(
+            @AuthenticationPrincipal CustomUserDetails principal) {
+        Long userId = (principal != null) ? principal.getId() : null;
+        return ResponseEntity.ok(multipartUploadService.getUploadConfig(userId));
     }
 
     @GetMapping("/multipart/active")

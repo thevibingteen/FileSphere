@@ -3,9 +3,6 @@ if (!isLoggedIn()) {
 }
 
 const DEFAULT_ALLOWED_EXTENSIONS = ['pdf', 'doc', 'docx', 'txt', 'jpg', 'jpeg', 'png', 'zip', 'mkv', 'mp4', 'mov', 'avi', 'webm'];
-const MULTIPART_CONCURRENCY = 3;
-const MULTIPART_PART_RETRIES = 3;
-const MULTIPART_URL_BATCH_SIZE = 20;
 
 let uploadConfig = {
     storageProvider: 'local',
@@ -13,16 +10,20 @@ let uploadConfig = {
     maxProxyUploadBytes: 25 * 1024 * 1024,
     maxMultipartFileSizeBytes: 5 * 1024 * 1024 * 1024,
     partSizeBytes: 16 * 1024 * 1024,
-    allowedExtensions: DEFAULT_ALLOWED_EXTENSIONS.slice()
+    allowedExtensions: DEFAULT_ALLOWED_EXTENSIONS.slice(),
+    storageQuotaBytes: 10 * 1024 * 1024 * 1024,
+    storageUsedBytes: 0,
+    reservedBytes: 0,
+    remainingQuotaBytes: 10 * 1024 * 1024 * 1024,
+    maxConcurrentSmallUploads: 2,
+    maxConcurrentLargeUploads: 1,
+    multipartPartConcurrency: 3
 };
 let uploadConfigPromise = null;
-let isUploadRunning = false;
-let currentPageUploadSessionId = null;
 
 let currentFolderId = null;
 let folderPath = [{ id: null, name: 'My Drive' }];
-let selectedUploadFile = null;
-let selectedUploadHandle = null;
+let stagedSelections = []; // Array of { id, file, fileHandle }
 let viewMode = localStorage.getItem('filesphere_view_mode') || 'list';
 
 const fileInput = document.getElementById('file-input');
@@ -39,16 +40,14 @@ const sortDir = document.getElementById('sort-dir');
 const dropZone = document.getElementById('drop-zone');
 const browseFilesBtn = document.getElementById('browse-files-btn');
 const selectedFileBar = document.getElementById('selected-file-bar');
+const selectedCountBadge = document.getElementById('selected-count-badge');
 const selectedFileNameEl = document.getElementById('selected-file-name');
 const selectedFileSizeEl = document.getElementById('selected-file-size');
+const selectedQuotaSummaryEl = document.getElementById('selected-quota-summary');
+const selectedFilesListEl = document.getElementById('selected-files-list');
+const addMoreFilesBtn = document.getElementById('add-more-files-btn');
 const clearFileBtn = document.getElementById('clear-file-btn');
-const progressWrap = document.getElementById('upload-progress-wrap');
-const progressBar = document.getElementById('upload-progress-bar');
-const progressLabel = document.getElementById('upload-progress-label');
-const progressPct = document.getElementById('upload-progress-pct');
-const progressSpeed = document.getElementById('upload-progress-speed');
-const pauseUploadBtn = document.getElementById('pause-upload-btn');
-const cancelUploadBtn = document.getElementById('cancel-upload-btn');
+const startQueueBtn = document.getElementById('start-queue-btn');
 const uploadFormatsLabel = document.getElementById('upload-formats-label');
 const viewListBtn = document.getElementById('view-list-btn');
 const viewGridBtn = document.getElementById('view-grid-btn');
@@ -62,23 +61,37 @@ function getAllowedExtensions() {
 
 async function loadUploadConfig() {
     try {
-        const response = await authFetch('/api/files/upload-config');
-        if (!response.ok) return uploadConfig;
-        const data = await response.json();
-        uploadConfig = Object.assign({}, uploadConfig, data || {});
+        if (window.FileSphereUploadManager && typeof window.FileSphereUploadManager.refreshUploadConfig === 'function') {
+            uploadConfig = Object.assign({}, uploadConfig, await window.FileSphereUploadManager.refreshUploadConfig());
+        } else {
+            const response = await authFetch('/api/files/upload-config');
+            if (response.ok) {
+                const data = await response.json();
+                uploadConfig = Object.assign({}, uploadConfig, data || {});
+            }
+        }
+        const exts = getAllowedExtensions();
+        if (fileInput) {
+            fileInput.setAttribute('accept', exts.map(e => '.' + e).join(','));
+        }
         if (uploadFormatsLabel) {
-            const exts = getAllowedExtensions().join(', ');
             const maxLabel = fsFormatSize(uploadConfig.maxMultipartFileSizeBytes || (5 * 1024 * 1024 * 1024));
-            uploadFormatsLabel.textContent = 'Supported types: ' + exts + ' (supports large files up to ' + maxLabel + ')';
+            const smallConc = uploadConfig.maxConcurrentSmallUploads || 2;
+            const largeConc = uploadConfig.maxConcurrentLargeUploads || 1;
+            uploadFormatsLabel.textContent = 'Supported types: ' + exts.join(', ') +
+                ' (up to ' + maxLabel + ' • queue runs ' + smallConc + ' small / ' + largeConc + ' large at a time)';
+        }
+        if (stagedSelections.length > 0) {
+            renderSelectionPanel();
         }
     } catch (_) {
-        // Fall back safely to defaults when offline or unauthenticated.
+        // Fall back safely when offline or unauthenticated.
     }
     return uploadConfig;
 }
 
-function ensureUploadConfig() {
-    if (!uploadConfigPromise) {
+function ensureUploadConfig(force = false) {
+    if (!uploadConfigPromise || force) {
         uploadConfigPromise = loadUploadConfig();
     }
     return uploadConfigPromise;
@@ -87,34 +100,6 @@ function ensureUploadConfig() {
 function getExtension(filename) {
     if (!filename || !filename.includes('.')) return '';
     return filename.slice(filename.lastIndexOf('.') + 1).trim().toLowerCase();
-}
-
-function inferUploadContentType(file) {
-    if (file && file.type) return file.type;
-    const ext = getExtension(file ? file.name : '');
-    if (ext === 'mkv') return 'video/x-matroska';
-    if (ext === 'mp4') return 'video/mp4';
-    if (ext === 'mov') return 'video/quicktime';
-    if (ext === 'avi') return 'video/x-msvideo';
-    if (ext === 'webm') return 'video/webm';
-    return '';
-}
-
-function formatRate(bytesPerSec) {
-    if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return 'Calculating speed...';
-    return fsFormatSize(bytesPerSec) + '/s';
-}
-
-function formatEta(seconds) {
-    if (!Number.isFinite(seconds) || seconds < 0) return '';
-    const rounded = Math.ceil(seconds);
-    if (rounded < 60) return rounded + 's left';
-    const mins = Math.floor(rounded / 60);
-    const secs = rounded % 60;
-    if (mins < 60) return mins + 'm ' + (secs < 10 ? '0' : '') + secs + 's left';
-    const hrs = Math.floor(mins / 60);
-    const remMins = mins % 60;
-    return hrs + 'h ' + (remMins < 10 ? '0' : '') + remMins + 'm left';
 }
 
 function fileTypeBadgeMeta(filename, contentType) {
@@ -135,155 +120,170 @@ function setUploadFeedback(text, tone) {
     uploadMessage.className = 'upload-feedback' + (text ? ' visible ' + (tone || 'info') : '');
 }
 
-function validateFileBeforeUpload(file) {
-    const allowed = getAllowedExtensions();
-    if (!file) {
-        return 'Please choose or drop a file first.';
-    }
-    if (file.size === 0) {
-        return 'Cannot upload "' + file.name + '": file is empty (0 B).';
-    }
-    const ext = getExtension(file.name);
-    if (!ext) {
-        return 'Cannot upload "' + file.name + '" (' + fsFormatSize(file.size) + '): file extension is missing. Supported types: ' + allowed.join(', ') + '.';
-    }
-    if (!allowed.includes(ext)) {
-        return 'Unsupported file type ".' + ext + '" (' + fsFormatSize(file.size) + '). Supported types: ' + allowed.join(', ') + '.';
-    }
-    const maxBytes = uploadConfig.maxMultipartFileSizeBytes || (5 * 1024 * 1024 * 1024);
-    if (file.size > maxBytes) {
-        return 'File "' + file.name + '" (' + fsFormatSize(file.size) + ') exceeds the maximum upload size of ' + fsFormatSize(maxBytes) + '.';
-    }
-    return null;
-}
-
-function updateSelectedFile(file, fileHandle = null) {
-    if (isUploadRunning) return;
-    selectedUploadFile = file || null;
-    selectedUploadHandle = file ? (fileHandle || null) : null;
-    if (!selectedFileBar) return;
-
-    if (!file) {
-        selectedFileBar.classList.add('hidden');
-        selectedFileNameEl.textContent = '';
-        selectedFileSizeEl.textContent = '';
-        if (!currentPageUploadSessionId) {
-            if (progressWrap) progressWrap.classList.add('hidden');
-            if (progressSpeed) progressSpeed.textContent = '';
-            if (pauseUploadBtn) pauseUploadBtn.classList.add('hidden');
-            if (cancelUploadBtn) cancelUploadBtn.classList.add('hidden');
-        }
-        setUploadFeedback('', '');
-        return;
-    }
-
-    selectedFileNameEl.textContent = file.name;
-    selectedFileSizeEl.textContent = fsFormatSize(file.size);
-    selectedFileBar.classList.remove('hidden');
-
-    const validationError = validateFileBeforeUpload(file);
-    if (validationError) {
-        setUploadFeedback(validationError, 'error');
-    } else {
-        const multipartTag = shouldUseMultipart(file) ? ' [multipart]' : '';
-        setUploadFeedback('Ready to upload "' + file.name + '" (' + fsFormatSize(file.size) + ')' + multipartTag + '.', 'info');
-    }
-}
-
 function shouldUseMultipart(file) {
+    if (window.FileSphereUploadManager && typeof window.FileSphereUploadManager.shouldUseMultipart === 'function') {
+        return window.FileSphereUploadManager.shouldUseMultipart(file, uploadConfig);
+    }
     if (!file) return false;
     const maxProxy = uploadConfig.maxProxyUploadBytes || (25 * 1024 * 1024);
     const partSize = uploadConfig.partSizeBytes || (16 * 1024 * 1024);
-    if (file.size > maxProxy) return true;
-    return uploadConfig.uploadMode === 'S3_PRESIGNED' && file.size > partSize;
+    return file.size > maxProxy || (uploadConfig.uploadMode === 'S3_PRESIGNED' && file.size > partSize);
 }
 
-function setUploadProgressUi(visible, { pct = 0, label = '', speed = '', pausable = false, pauseLabel = 'Pause', cancellable = false } = {}) {
-    if (!progressWrap) return;
-    progressWrap.classList.toggle('hidden', !visible);
-    if (!visible) {
-        if (progressSpeed) progressSpeed.textContent = '';
-        if (pauseUploadBtn) {
-            pauseUploadBtn.classList.add('hidden');
-            pauseUploadBtn.disabled = false;
-        }
-        if (cancelUploadBtn) {
-            cancelUploadBtn.classList.add('hidden');
-            cancelUploadBtn.disabled = false;
+function evaluateStagedBatch() {
+    if (window.FileSphereUploadManager && typeof window.FileSphereUploadManager.evaluateFilesBatch === 'function') {
+        return window.FileSphereUploadManager.evaluateFilesBatch(stagedSelections, uploadConfig, 0);
+    }
+    return stagedSelections.map(s => ({
+        file: s.file,
+        fileHandle: s.fileHandle || null,
+        uploadKind: shouldUseMultipart(s.file) ? 'MULTIPART' : 'STANDARD',
+        valid: true,
+        quotaExceeded: false,
+        reason: null
+    }));
+}
+
+function renderSelectionPanel() {
+    if (!selectedFileBar) return;
+    if (stagedSelections.length === 0) {
+        selectedFileBar.classList.add('hidden');
+        if (selectedFilesListEl) fsClear(selectedFilesListEl);
+        if (selectedCountBadge) selectedCountBadge.textContent = '0 selected';
+        if (selectedFileNameEl) selectedFileNameEl.textContent = '';
+        if (selectedFileSizeEl) selectedFileSizeEl.textContent = '';
+        if (selectedQuotaSummaryEl) selectedQuotaSummaryEl.textContent = '';
+        if (uploadBtn) uploadBtn.textContent = 'Upload';
+        if (startQueueBtn) {
+            startQueueBtn.textContent = 'Start upload';
+            startQueueBtn.disabled = false;
         }
         return;
     }
-    progressBar.style.width = Math.max(0, Math.min(100, pct)) + '%';
-    progressPct.textContent = Math.max(0, Math.min(100, pct)) + '%';
-    if (label) progressLabel.textContent = label;
-    if (progressSpeed) progressSpeed.textContent = speed || '';
-    if (pauseUploadBtn) {
-        pauseUploadBtn.classList.toggle('hidden', !pausable);
-        pauseUploadBtn.textContent = pauseLabel || 'Pause';
+
+    selectedFileBar.classList.remove('hidden');
+    const evaluated = evaluateStagedBatch();
+    const totalSize = stagedSelections.reduce((sum, s) => sum + (s.file ? s.file.size : 0), 0);
+    const validCount = evaluated.filter(e => e.valid).length;
+    const invalidCount = evaluated.length - validCount;
+
+    if (selectedCountBadge) {
+        selectedCountBadge.textContent = stagedSelections.length + (stagedSelections.length === 1 ? ' file selected' : ' files selected');
     }
-    if (cancelUploadBtn) cancelUploadBtn.classList.toggle('hidden', !cancellable);
-}
+    if (selectedFileNameEl) {
+        selectedFileNameEl.textContent = validCount + ' ready' + (invalidCount > 0 ? ', ' + invalidCount + ' blocked' : '');
+    }
+    if (selectedFileSizeEl) {
+        selectedFileSizeEl.textContent = 'Total size: ' + fsFormatSize(totalSize);
+    }
+    if (selectedQuotaSummaryEl) {
+        if (window.FileSphereUploadManager && uploadConfig.storageQuotaBytes > 0) {
+            const avail = window.FileSphereUploadManager.getProjectedAvailableQuota(uploadConfig, null);
+            selectedQuotaSummaryEl.textContent = 'Remaining quota: ' + fsFormatSize(avail) + ' / ' + fsFormatSize(uploadConfig.storageQuotaBytes);
+        } else {
+            selectedQuotaSummaryEl.textContent = '';
+        }
+    }
 
-function parseJsonSafe(text) {
-    try {
-        return text ? JSON.parse(text) : null;
-    } catch (_) {
-        return null;
+    if (startQueueBtn) {
+        startQueueBtn.textContent = validCount > 0 ? ('Upload (' + validCount + ')') : 'Queue files';
+        startQueueBtn.disabled = false;
+    }
+    if (uploadBtn) {
+        uploadBtn.textContent = stagedSelections.length > 0 ? ('Upload (' + validCount + ')') : 'Upload';
+    }
+
+    if (selectedFilesListEl) {
+        fsClear(selectedFilesListEl);
+        stagedSelections.forEach((entry, index) => {
+            const evalResult = evaluated[index];
+            const f = entry.file;
+            const card = fsEl('div', { className: 'selected-file-row' + (evalResult.valid ? '' : ' invalid') });
+            const info = fsEl('div', { className: 'selected-file-row-main' });
+            const badgeMeta = fileTypeBadgeMeta(f.name, f.type);
+            info.appendChild(fsEl('span', { className: 'file-type-badge ' + badgeMeta.cls, text: badgeMeta.label }));
+
+            const textCol = fsEl('div', { className: 'selected-file-row-text' });
+            const titleLine = fsEl('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } });
+            titleLine.appendChild(fsEl('span', { className: 'selected-file-name', text: f.name }));
+            titleLine.appendChild(fsEl('span', { className: 'selected-file-size', text: fsFormatSize(f.size) }));
+            titleLine.appendChild(fsEl('span', {
+                className: 'badge',
+                text: evalResult.uploadKind === 'MULTIPART' ? 'Multipart' : 'Standard',
+                style: { marginRight: '0' }
+            }));
+            titleLine.appendChild(fsEl('span', {
+                className: 'badge ' + (evalResult.valid ? 'teal' : (evalResult.quotaExceeded ? 'amber' : 'danger')),
+                text: evalResult.valid ? 'Ready' : (evalResult.quotaExceeded ? 'Quota Exceeded' : 'Invalid'),
+                style: { marginRight: '0' }
+            }));
+            textCol.appendChild(titleLine);
+
+            if (!evalResult.valid && evalResult.reason) {
+                textCol.appendChild(fsEl('div', { className: 'selected-file-error', text: evalResult.reason }));
+            }
+            info.appendChild(textCol);
+
+            const removeBtn = fsEl('button', {
+                type: 'button',
+                className: 'small btn-secondary selected-file-remove',
+                text: 'Remove',
+                onClick: () => removeSelectedFile(entry.id)
+            });
+
+            card.append(info, removeBtn);
+            selectedFilesListEl.appendChild(card);
+        });
+    }
+
+    if (invalidCount > 0 && validCount > 0) {
+        setUploadFeedback(validCount + ' file(s) ready to upload; ' + invalidCount + ' failed validation/quota checks and will not block valid files.', 'info');
+    } else if (invalidCount > 0 && validCount === 0) {
+        setUploadFeedback(evaluated[0].reason || 'Selected files cannot be uploaded.', 'error');
+    } else {
+        setUploadFeedback('Ready to upload ' + stagedSelections.length + ' file(s) (' + fsFormatSize(totalSize) + ').', 'info');
     }
 }
 
-function formatHttpError(status, parsed, fallbackPrefix) {
-    const serverMsg = parsed && parsed.message ? parsed.message : null;
-    if (status === 401) return serverMsg || 'Your session has expired. Please sign in again.';
-    if (status === 413) return serverMsg || 'Upload rejected (HTTP 413): file exceeds size limit or storage quota.';
-    if (status === 409) return serverMsg || 'This file already exists in your workspace.';
-    if (status === 410) return serverMsg || 'Upload session expired or was cancelled.';
-    if (status === 400 || status === 403 || status === 404) return serverMsg || (fallbackPrefix + ' (HTTP ' + status + ').');
-    return serverMsg || (fallbackPrefix + ' (HTTP ' + status + ').');
+function removeSelectedFile(selectionId) {
+    stagedSelections = stagedSelections.filter(s => s.id !== selectionId);
+    renderSelectionPanel();
+    if (stagedSelections.length === 0) {
+        setUploadFeedback('', '');
+    }
 }
 
-function xhrUpload(url, formData, fileSize, onProgress) {
-    return new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open('POST', url, true);
-        xhr.setRequestHeader('Authorization', 'Bearer ' + getToken());
+async function addFilesToSelection(fileEntries) {
+    await ensureUploadConfig(true);
+    let addedCount = 0;
+    let duplicateCount = 0;
 
-        const startedAt = Date.now();
-        xhr.upload.onprogress = (e) => {
-            if (e.lengthComputable && onProgress) {
-                const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
-                const speedBps = e.loaded / elapsedSec;
-                const etaSeconds = speedBps > 0 ? Math.max(0, (e.total - e.loaded) / speedBps) : -1;
-                const pct = Math.min(99, Math.round((e.loaded / e.total) * 100));
-                onProgress(pct, e.loaded, e.total, speedBps, etaSeconds);
-            }
-        };
+    for (const raw of fileEntries || []) {
+        const file = raw && raw.file ? raw.file : raw;
+        if (!file) continue;
+        const alreadyStaged = stagedSelections.some(s =>
+            s.file.name === file.name &&
+            s.file.size === file.size &&
+            s.file.lastModified === file.lastModified
+        );
+        if (alreadyStaged) {
+            duplicateCount++;
+            continue;
+        }
+        stagedSelections.push({
+            id: 'sel-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
+            file,
+            fileHandle: raw && raw.fileHandle ? raw.fileHandle : null
+        });
+        addedCount++;
+    }
 
-        xhr.onload = () => {
-            const parsed = parseJsonSafe(xhr.responseText);
-            if (xhr.status >= 200 && xhr.status < 300) {
-                resolve(parsed || {});
-                return;
-            }
-            reject(new Error(formatHttpError(xhr.status, parsed, 'Server rejected upload')));
-        };
-
-        xhr.onerror = () => {
-            if (!navigator.onLine) {
-                reject(new Error('Network offline: check your internet connection and try again.'));
-            } else if (fileSize > (uploadConfig.maxProxyUploadBytes || 25 * 1024 * 1024)) {
-                reject(new Error('Connection interrupted: file exceeds single-request upload limit.'));
-            } else {
-                reject(new Error('Cannot reach the FileSphere backend server. Ensure the server is running and try again.'));
-            }
-        };
-
-        xhr.ontimeout = () => {
-            reject(new Error('Upload timed out while waiting for the server to respond.'));
-        };
-
-        xhr.send(formData);
-    });
+    renderSelectionPanel();
+    if (duplicateCount > 0 && addedCount === 0) {
+        setUploadFeedback('Selected file(s) are already in your selection list.', 'info');
+    } else if (duplicateCount > 0) {
+        showToast(duplicateCount + ' duplicate file(s) skipped from selection.', 'info');
+    }
 }
 
 function renderBreadcrumb() {
@@ -440,7 +440,7 @@ function buildActionButtons(f) {
     const moreBtn = fsEl('button', {
         type: 'button',
         className: 'small actions-trigger',
-        text: 'Actions ?',
+        text: 'Actions \u25BE',
         onClick: (e) => {
             e.stopPropagation();
             openActionMenu(moreBtn, f);
@@ -530,8 +530,8 @@ async function loadFiles() {
                 title: hasActiveFilter ? 'No matching files found' : 'No files in this folder yet',
                 description: hasActiveFilter
                     ? 'Try adjusting your search query or clearing the active file type filter.'
-                    : 'Drag and drop a supported file above, or upload directly into this location.',
-                ctaLabel: hasActiveFilter ? 'Clear filters' : 'Upload a file',
+                    : 'Drag and drop supported files above, or upload directly into this location.',
+                ctaLabel: hasActiveFilter ? 'Clear filters' : 'Select files',
                 onCta: hasActiveFilter
                     ? () => {
                         searchInput.value = '';
@@ -582,11 +582,14 @@ function loadEverything() {
 async function openFileWithPickerOrInput() {
     if (typeof window.showOpenFilePicker === 'function') {
         try {
-            const handles = await window.showOpenFilePicker({ multiple: false });
-            if (handles && handles[0]) {
-                const handle = handles[0];
-                const file = await handle.getFile();
-                updateSelectedFile(file, handle);
+            const handles = await window.showOpenFilePicker({ multiple: true });
+            if (handles && handles.length > 0) {
+                const picked = [];
+                for (const handle of handles) {
+                    const file = await handle.getFile();
+                    picked.push({ file, fileHandle: handle });
+                }
+                await addFilesToSelection(picked);
                 return;
             }
         } catch (err) {
@@ -596,10 +599,13 @@ async function openFileWithPickerOrInput() {
     fileInput.click();
 }
 
-// File input & drag-and-drop wiring
-fileInput.addEventListener('change', () => {
-    const file = fileInput.files && fileInput.files[0];
-    updateSelectedFile(file || null, null);
+// File input & drag-and-drop wiring (multi-file cumulative selection)
+fileInput.addEventListener('change', async () => {
+    const files = Array.from(fileInput.files || []);
+    fileInput.value = '';
+    if (files.length > 0) {
+        await addFilesToSelection(files.map(f => ({ file: f, fileHandle: null })));
+    }
 });
 
 if (browseFilesBtn) {
@@ -609,10 +615,19 @@ if (browseFilesBtn) {
     });
 }
 
+if (addMoreFilesBtn) {
+    addMoreFilesBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openFileWithPickerOrInput();
+    });
+}
+
 if (clearFileBtn) {
     clearFileBtn.addEventListener('click', () => {
         fileInput.value = '';
-        updateSelectedFile(null, null);
+        stagedSelections = [];
+        renderSelectionPanel();
+        setUploadFeedback('', '');
     });
 }
 
@@ -634,241 +649,88 @@ if (dropZone) {
         });
     });
     dropZone.addEventListener('drop', async (e) => {
-        const items = e.dataTransfer && e.dataTransfer.items;
-        if (items && items[0] && typeof items[0].getAsFileSystemHandle === 'function') {
-            try {
-                const handle = await items[0].getAsFileSystemHandle();
-                if (handle && handle.kind === 'file') {
-                    const file = await handle.getFile();
-                    updateSelectedFile(file, handle);
-                    return;
+        const droppedEntries = [];
+        const items = e.dataTransfer && e.dataTransfer.items ? Array.from(e.dataTransfer.items) : [];
+        if (items.length > 0) {
+            for (const item of items) {
+                if (item.kind !== 'file') continue;
+                if (typeof item.getAsFileSystemHandle === 'function') {
+                    try {
+                        const handle = await item.getAsFileSystemHandle();
+                        if (handle && handle.kind === 'file') {
+                            const f = await handle.getFile();
+                            droppedEntries.push({ file: f, fileHandle: handle });
+                            continue;
+                        }
+                    } catch (_) {}
                 }
-            } catch (_) {}
+                if (typeof item.getAsFile === 'function') {
+                    const f = item.getAsFile();
+                    if (f) droppedEntries.push({ file: f, fileHandle: null });
+                }
+            }
+        } else if (e.dataTransfer && e.dataTransfer.files) {
+            Array.from(e.dataTransfer.files).forEach(f => droppedEntries.push({ file: f, fileHandle: null }));
         }
-        const files = e.dataTransfer && e.dataTransfer.files;
-        if (files && files.length > 0) {
-            updateSelectedFile(files[0], null);
-        }
-    });
-}
-
-if (pauseUploadBtn) {
-    pauseUploadBtn.addEventListener('click', async () => {
-        if (!currentPageUploadSessionId || !window.FileSphereUploadManager) return;
-        const mgr = window.FileSphereUploadManager;
-        const sessions = mgr.getActiveSessions();
-        const active = sessions.find(s => s.sessionId === currentPageUploadSessionId);
-        if (!active) return;
-        if (mgr.isRunningLocally(currentPageUploadSessionId)) {
-            await mgr.pauseUpload(currentPageUploadSessionId);
-        } else {
-            await mgr.resumeUpload(currentPageUploadSessionId, { allowPrompt: true }).catch(() => {});
+        if (droppedEntries.length > 0) {
+            await addFilesToSelection(droppedEntries);
         }
     });
 }
 
-if (cancelUploadBtn) {
-    cancelUploadBtn.addEventListener('click', async () => {
-        if (!currentPageUploadSessionId || !window.FileSphereUploadManager) return;
-        await window.FileSphereUploadManager.cancelUpload(currentPageUploadSessionId, false);
-    });
-}
-
-function renderManagerSessionInUploadBox(sessionRecord) {
-    if (!sessionRecord || !window.FileSphereUploadManager) return;
-    currentPageUploadSessionId = sessionRecord.sessionId;
-    const total = Math.max(1, Number(sessionRecord.declaredSize) || 1);
-    const uploaded = Math.min(total, Math.max(0, Number(sessionRecord.uploadedBytes) || 0));
-    const pct = sessionRecord.status === 'COMPLETING' ? 99 : Math.min(99, Math.round((uploaded / total) * 100));
-    const completedParts = sessionRecord.completedParts
-        ? Object.keys(sessionRecord.completedParts).length
-        : (sessionRecord.completedCount || 0);
-    const prog = window.FileSphereUploadManager.getSessionProgress(sessionRecord.sessionId) || {};
-    const running = window.FileSphereUploadManager.isRunningLocally(sessionRecord.sessionId);
-
-    const partInfo = ' • Part ' + completedParts + '/' + sessionRecord.totalParts;
-    const label = sessionRecord.phaseLabel || (fsFormatSize(uploaded) + ' / ' + fsFormatSize(total) + partInfo);
-    let speedText = '';
-    if (sessionRecord.phaseLabel) {
-        speedText = 'Please wait...';
-    } else if (running || (prog.speedBps && prog.speedBps > 0 && sessionRecord.status === 'IN_PROGRESS')) {
-        const eta = formatEta(prog.etaSeconds);
-        speedText = formatRate(prog.speedBps) + (eta ? ' • ' + eta : '');
-    } else if (sessionRecord.permissionRequired) {
-        speedText = 'Click Resume to grant file access';
-    } else if (sessionRecord.needsFileSelection) {
-        speedText = 'Click Resume to select original file "' + sessionRecord.filename + '"';
-    } else if (sessionRecord.status === 'PAUSED') {
-        speedText = 'Paused — parts preserved';
+async function startSelectedUploads() {
+    if (stagedSelections.length === 0) {
+        const direct = Array.from(fileInput.files || []);
+        if (direct.length > 0) {
+            await addFilesToSelection(direct.map(f => ({ file: f, fileHandle: null })));
+            fileInput.value = '';
+        }
     }
 
-    setUploadProgressUi(true, {
-        pct,
-        label,
-        speed: speedText,
-        pausable: sessionRecord.status !== 'COMPLETING' && sessionRecord.status !== 'FAILED_RETRYABLE' && sessionRecord.status !== 'COMPLETED',
-        pauseLabel: running ? 'Pause' : 'Resume',
-        cancellable: sessionRecord.status !== 'COMPLETING' && sessionRecord.status !== 'FAILED_RETRYABLE' && sessionRecord.status !== 'COMPLETED'
-    });
+    if (stagedSelections.length === 0) {
+        setUploadFeedback('Please choose or drop one or more files first.', 'error');
+        return;
+    }
+
+    const batch = stagedSelections.slice();
+    stagedSelections = [];
+    fileInput.value = '';
+    renderSelectionPanel();
+
+    if (window.FileSphereUploadManager && typeof window.FileSphereUploadManager.enqueueFiles === 'function') {
+        const res = await window.FileSphereUploadManager.enqueueFiles(batch, { folderId: currentFolderId });
+        if (res.skippedDuplicates.length > 0 && res.createdItems.length === 0) {
+            setUploadFeedback('All selected files are already active in the upload queue.', 'info');
+            return;
+        }
+        if (res.validCount > 0 && res.failedCount > 0) {
+            setUploadFeedback('Started ' + res.validCount + ' file(s); ' + res.failedCount + ' failed validation or quota checks.', 'info');
+        } else if (res.validCount > 0) {
+            setUploadFeedback('Queued ' + res.validCount + ' file(s) for upload.', 'info');
+        } else if (res.failedCount > 0) {
+            setUploadFeedback('No valid files could start (' + res.failedCount + ' blocked by validation/quota).', 'error');
+        }
+    }
+}
+
+if (uploadBtn) {
+    uploadBtn.addEventListener('click', () => startSelectedUploads());
+}
+if (startQueueBtn) {
+    startQueueBtn.addEventListener('click', () => startSelectedUploads());
 }
 
 if (window.FileSphereUploadManager) {
-    window.FileSphereUploadManager.subscribe((eventType, sessionId, data, sessionRecord) => {
-        if (eventType === 'started' || eventType === 'progress' || eventType === 'paused') {
-            if (sessionRecord && (eventType === 'started' || !currentPageUploadSessionId || currentPageUploadSessionId === sessionId)) {
-                renderManagerSessionInUploadBox(sessionRecord);
-            }
-        } else if (eventType === 'synced') {
-            const list = window.FileSphereUploadManager.getActiveSessions();
-            if (list.length > 0 && (!currentPageUploadSessionId || list.some(s => s.sessionId === currentPageUploadSessionId))) {
-                const target = list.find(s => s.sessionId === currentPageUploadSessionId) || list[0];
-                renderManagerSessionInUploadBox(target);
-            } else if (list.length === 0 && currentPageUploadSessionId) {
-                currentPageUploadSessionId = null;
-                setUploadProgressUi(false);
-            }
-        } else if (eventType === 'completed') {
-            if (currentPageUploadSessionId === sessionId) {
-                currentPageUploadSessionId = null;
-            }
-            if (data && data.originalName) {
-                setUploadProgressUi(true, {
-                    pct: 100,
-                    label: 'Completed "' + data.originalName + '" (' + fsFormatSize(data.size) + ')',
-                    speed: 'Verified',
-                    pausable: false,
-                    cancellable: false
-                });
-                setUploadFeedback('Uploaded "' + data.originalName + '" (' + fsFormatSize(data.size) + ').', 'success');
-            } else {
-                setUploadProgressUi(false);
-            }
+    window.FileSphereUploadManager.subscribe((eventType, _id, data) => {
+        if (eventType === 'completed') {
             loadFiles();
-        } else if (eventType === 'cancelled') {
-            if (currentPageUploadSessionId === sessionId) {
-                currentPageUploadSessionId = null;
-                setUploadProgressUi(false);
-                setUploadFeedback('Upload cancelled by user.', 'info');
-            }
-        } else if (eventType === 'error' && sessionRecord && currentPageUploadSessionId === sessionId) {
-            renderManagerSessionInUploadBox(sessionRecord);
-            if (sessionRecord.errorMessage) {
-                setUploadFeedback(sessionRecord.errorMessage, 'error');
-            }
+            loadUploadConfig();
+            if (stagedSelections.length > 0) renderSelectionPanel();
+        } else if (eventType === 'config' && data) {
+            uploadConfig = Object.assign({}, uploadConfig, data);
         }
     });
 }
-
-async function performUpload(file, targetFileId = null, fileHandle = null) {
-    await ensureUploadConfig();
-    const validationError = validateFileBeforeUpload(file);
-    if (validationError) {
-        setUploadFeedback(validationError, 'error');
-        if (targetFileId) showToast(validationError, 'error');
-        return null;
-    }
-
-    const useMultipart = shouldUseMultipart(file);
-    if (useMultipart && window.FileSphereUploadManager) {
-        setUploadFeedback(
-            (targetFileId ? 'Starting multipart version upload "' : 'Starting multipart upload "') + file.name + '" (' + fsFormatSize(file.size) + ')...',
-            'info'
-        );
-        const handleToUse = targetFileId ? null : (fileHandle || selectedUploadHandle);
-        if (!targetFileId) {
-            fileInput.value = '';
-            selectedUploadFile = null;
-            selectedUploadHandle = null;
-            if (selectedFileBar) selectedFileBar.classList.add('hidden');
-        }
-        try {
-            return await window.FileSphereUploadManager.startMultipartUpload(file, {
-                fileHandle: handleToUse,
-                folderId: currentFolderId,
-                targetFileId
-            });
-        } catch (err) {
-            const msg = err && err.message ? err.message : 'Upload interrupted.';
-            setUploadFeedback(msg, 'error');
-            return null;
-        }
-    }
-
-    isUploadRunning = true;
-    uploadBtn.disabled = true;
-    if (clearFileBtn) clearFileBtn.disabled = true;
-    if (browseFilesBtn) browseFilesBtn.disabled = true;
-    const origBtnText = uploadBtn.textContent;
-    uploadBtn.textContent = 'Uploading...';
-
-    setUploadProgressUi(true, {
-        pct: 0,
-        label: 'Uploading ' + file.name + '...',
-        speed: 'Connecting...',
-        pausable: false,
-        cancellable: false
-    });
-    setUploadFeedback(
-        (targetFileId ? 'Uploading new version "' : 'Uploading "') + file.name + '" (' + fsFormatSize(file.size) + ')...',
-        'info'
-    );
-
-    try {
-        const formData = new FormData();
-        formData.append('file', file);
-        if (!targetFileId && currentFolderId) formData.append('folderId', currentFolderId);
-        const endpoint = targetFileId ? ('/api/files/' + targetFileId + '/versions') : '/api/files/upload';
-        const data = await xhrUpload(endpoint, formData, file.size, (pct, loaded, total, speedBps, etaSeconds) => {
-            const eta = formatEta(etaSeconds);
-            setUploadProgressUi(true, {
-                pct,
-                label: fsFormatSize(loaded) + ' / ' + fsFormatSize(total),
-                speed: formatRate(speedBps) + (eta ? ' • ' + eta : ''),
-                pausable: false,
-                cancellable: false
-            });
-        });
-
-        setUploadProgressUi(true, {
-            pct: 100,
-            label: 'Completed "' + data.originalName + '" (' + fsFormatSize(data.size) + ')',
-            speed: 'Verified',
-            pausable: false,
-            cancellable: false
-        });
-        if (targetFileId) {
-            setUploadFeedback('Uploaded "' + data.originalName + '" as version ' + data.currentVersion + '.', 'success');
-            showToast('Uploaded as version ' + data.currentVersion + '.', 'success');
-        } else {
-            setUploadFeedback('Uploaded "' + data.originalName + '" (' + fsFormatSize(data.size) + ').', 'success');
-            showToast('Uploaded ' + data.originalName, 'success');
-            fileInput.value = '';
-            selectedUploadFile = null;
-            selectedUploadHandle = null;
-            if (selectedFileBar) selectedFileBar.classList.add('hidden');
-        }
-        loadFiles();
-        return data;
-    } catch (err) {
-        setUploadProgressUi(false);
-        const msg = err && err.message ? err.message : 'Upload failed.';
-        setUploadFeedback(msg, 'error');
-        showToast(msg, 'error');
-        return null;
-    } finally {
-        isUploadRunning = false;
-        uploadBtn.disabled = false;
-        if (clearFileBtn) clearFileBtn.disabled = false;
-        if (browseFilesBtn) browseFilesBtn.disabled = false;
-        uploadBtn.textContent = origBtnText;
-    }
-}
-
-uploadBtn.addEventListener('click', async () => {
-    if (isUploadRunning) return;
-    const file = selectedUploadFile || (fileInput.files && fileInput.files[0]);
-    await performUpload(file, null);
-});
 
 async function downloadFile(id, filename) {
     try {
@@ -916,16 +778,17 @@ function deleteFile(id, name) {
 }
 
 function newVersion(id) {
-    if (isUploadRunning) {
-        showToast('An upload is already in progress.', 'info');
-        return;
-    }
     const picker = document.createElement('input');
     picker.type = 'file';
     picker.onchange = async () => {
         const file = picker.files && picker.files[0];
-        if (!file) return;
-        await performUpload(file, id);
+        if (!file || !window.FileSphereUploadManager) return;
+        const result = await window.FileSphereUploadManager.enqueueFiles([{ file }], { targetFileId: id });
+        if (result.validCount > 0) {
+            setUploadFeedback('Queued new version "' + file.name + '" for upload.', 'info');
+        } else if (result.createdItems[0] && result.createdItems[0].errorMessage) {
+            showToast(result.createdItems[0].errorMessage, 'error');
+        }
     };
     picker.click();
 }
@@ -990,39 +853,186 @@ async function showVersions(id, fileName) {
 function shareFile(id, fileName) {
     let modeSelect;
     let emailInput;
+    let verifyBtn;
+    let verifyStatusEl;
     let permSelect;
+    let confirmPreviewEl;
     let daysInput;
     let userGroup;
     let linkGroup;
+    let activeListWrap;
+    let verifiedRecipient = null;
+
+    function updateConfirmPreview() {
+        if (!confirmPreviewEl) return;
+        const email = emailInput ? emailInput.value.trim() : '';
+        const perm = permSelect ? permSelect.value : 'VIEWER';
+        if (modeSelect && modeSelect.value === 'LINK') {
+            const days = Number(daysInput ? daysInput.value : 7);
+            confirmPreviewEl.textContent = 'Create view-only temporary link for "' + (fileName || 'file') + '" expiring in ' + days + ' day(s).';
+        } else if (email) {
+            const who = verifiedRecipient && verifiedRecipient.email === email.toLowerCase()
+                ? (verifiedRecipient.name + ' (' + verifiedRecipient.email + ')')
+                : email;
+            confirmPreviewEl.textContent = 'Confirm sharing "' + (fileName || 'file') + '" with ' + who + ' as ' + perm + '.';
+        } else {
+            confirmPreviewEl.textContent = 'Enter a FileSphere account email and permission level to share.';
+        }
+    }
+
+    async function verifyRecipientAccount() {
+        if (!emailInput || !verifyStatusEl) return false;
+        const email = emailInput.value.trim().toLowerCase();
+        verifiedRecipient = null;
+        if (!email) {
+            verifyStatusEl.className = 'share-verify-status error';
+            verifyStatusEl.textContent = 'Enter a recipient email address first.';
+            verifyStatusEl.classList.remove('hidden');
+            return false;
+        }
+        verifyBtn.disabled = true;
+        try {
+            const res = await authFetch('/api/users/lookup?email=' + encodeURIComponent(email));
+            const data = await res.json().catch(() => ({}));
+            verifyStatusEl.classList.remove('hidden');
+            if (!res.ok) {
+                verifyStatusEl.className = 'share-verify-status error';
+                verifyStatusEl.textContent = data.message || 'Invalid recipient email address.';
+                return false;
+            }
+            if (!data.exists) {
+                verifyStatusEl.className = 'share-verify-status error';
+                verifyStatusEl.textContent = data.message || 'No FileSphere user found with that email.';
+                return false;
+            }
+            if (data.selfShare) {
+                verifyStatusEl.className = 'share-verify-status error';
+                verifyStatusEl.textContent = data.message || 'You cannot share a file with yourself.';
+                return false;
+            }
+            verifiedRecipient = data;
+            verifyStatusEl.className = 'share-verify-status success';
+            verifyStatusEl.textContent = 'Verified FileSphere user: ' + data.name + ' (' + data.email + ')';
+            updateConfirmPreview();
+            return true;
+        } catch (_) {
+            verifyStatusEl.className = 'share-verify-status error';
+            verifyStatusEl.textContent = 'Network error while verifying recipient email.';
+            verifyStatusEl.classList.remove('hidden');
+            return false;
+        } finally {
+            verifyBtn.disabled = false;
+        }
+    }
+
+    async function loadActiveSharesForModal() {
+        if (!activeListWrap) return;
+        fsClear(activeListWrap);
+        activeListWrap.appendChild(fsEl('div', { className: 'muted', text: 'Loading active shares...', style: { fontSize: '12px' } }));
+        try {
+            const res = await authFetch('/api/files/' + id + '/shares');
+            const list = await res.json().catch(() => []);
+            fsClear(activeListWrap);
+            activeListWrap.appendChild(fsEl('div', {
+                text: 'Active shares & links (' + list.length + ')',
+                style: { fontWeight: '600', fontSize: '12.5px', color: 'var(--text-main)' }
+            }));
+            if (!res.ok || list.length === 0) {
+                activeListWrap.appendChild(fsEl('div', {
+                    className: 'muted',
+                    text: 'Not shared with any collaborators or links yet.',
+                    style: { fontSize: '12px', marginTop: '6px' }
+                }));
+                return;
+            }
+            list.forEach(s => {
+                const row = fsEl('div', { className: 'share-active-item' });
+                const left = fsEl('div');
+                const desc = s.shareType === 'LINK'
+                    ? ('Public link (' + s.permission + ') • Expires ' + new Date(s.expiresAt).toLocaleDateString())
+                    : (s.sharedWithEmail + ' • ' + s.permission);
+                left.appendChild(fsEl('span', { text: desc }));
+
+                const btns = fsEl('div', { style: { display: 'flex', gap: '6px' } });
+                if (s.shareType === 'LINK' && s.shareToken) {
+                    const linkUrl = window.location.origin + '/api/shared/links/' + s.shareToken;
+                    btns.appendChild(fsEl('button', {
+                        type: 'button',
+                        className: 'small btn-secondary',
+                        text: 'Copy',
+                        onClick: async () => {
+                            if (navigator.clipboard) {
+                                await navigator.clipboard.writeText(linkUrl);
+                                showToast('Share link copied.', 'success');
+                            }
+                        }
+                    }));
+                }
+                btns.appendChild(fsEl('button', {
+                    type: 'button',
+                    className: 'small btn-delete',
+                    text: 'Revoke',
+                    onClick: async () => {
+                        const revRes = await authFetch('/api/shares/' + s.id, { method: 'DELETE' });
+                        if (revRes.ok) {
+                            showToast('Sharing revoked.', 'success');
+                            loadActiveSharesForModal();
+                        } else {
+                            showToast('Could not revoke share.', 'error');
+                        }
+                    }
+                }));
+                row.append(left, btns);
+                activeListWrap.appendChild(row);
+            });
+        } catch (_) {
+            fsClear(activeListWrap);
+        }
+    }
 
     fsOpenModal({
         title: 'Share "' + (fileName || 'File') + '"',
-        confirmText: 'Share',
+        confirmText: 'Confirm Share',
         buildBody: (body) => {
             const typeLabel = fsEl('label', { text: 'Share mode' });
             modeSelect = fsEl('select');
             modeSelect.append(
                 new Option('Share with FileSphere user', 'USER'),
-                new Option('Create temporary public link', 'LINK')
+                new Option('Create temporary public link (Viewer)', 'LINK')
             );
             typeLabel.appendChild(modeSelect);
             body.appendChild(typeLabel);
 
             userGroup = fsEl('div', { style: { marginTop: '12px' } });
-            const emailLabel = fsEl('label', { text: 'Recipient email' });
+            userGroup.appendChild(fsEl('label', { text: 'Recipient FileSphere email' }));
+            const lookupRow = fsEl('div', { className: 'share-lookup-row' });
             emailInput = fsEl('input');
+            emailInput.id = 'share-recipient-email';
             emailInput.type = 'email';
             emailInput.placeholder = 'teammate@example.com';
-            emailLabel.appendChild(emailInput);
+            verifyBtn = fsEl('button', {
+                type: 'button',
+                className: 'small btn-secondary',
+                text: 'Verify',
+                onClick: () => verifyRecipientAccount()
+            });
+            verifyBtn.id = 'share-verify-btn';
+            lookupRow.append(emailInput, verifyBtn);
+            userGroup.appendChild(lookupRow);
+
+            verifyStatusEl = fsEl('div', { className: 'share-verify-status hidden' });
+            verifyStatusEl.id = 'share-verify-status';
+            userGroup.appendChild(verifyStatusEl);
 
             const permLabel = fsEl('label', { text: 'Permission', style: { display: 'block', marginTop: '12px' } });
             permSelect = fsEl('select');
+            permSelect.id = 'share-permission-select';
             permSelect.append(
-                new Option('Viewer (read & download)', 'VIEWER'),
-                new Option('Editor (can upload new versions)', 'EDITOR')
+                new Option('Viewer (read & download only)', 'VIEWER'),
+                new Option('Editor (can download & upload new versions)', 'EDITOR')
             );
             permLabel.appendChild(permSelect);
-            userGroup.append(emailLabel, permLabel);
+            userGroup.appendChild(permLabel);
 
             linkGroup = fsEl('div', { className: 'hidden', style: { marginTop: '12px' } });
             const daysLabel = fsEl('label', { text: 'Expires in days (1–30, default 7)' });
@@ -1034,13 +1044,31 @@ function shareFile(id, fileName) {
             daysLabel.appendChild(daysInput);
             linkGroup.appendChild(daysLabel);
 
+            confirmPreviewEl = fsEl('div', {
+                className: 'share-verify-status info',
+                style: { marginTop: '12px' }
+            });
+            confirmPreviewEl.id = 'share-confirm-preview';
+
+            activeListWrap = fsEl('div', { className: 'share-active-list' });
+
+            emailInput.addEventListener('input', () => {
+                verifiedRecipient = null;
+                verifyStatusEl.classList.add('hidden');
+                updateConfirmPreview();
+            });
+            permSelect.addEventListener('change', updateConfirmPreview);
+            daysInput.addEventListener('input', updateConfirmPreview);
             modeSelect.addEventListener('change', () => {
                 const isLink = modeSelect.value === 'LINK';
                 userGroup.classList.toggle('hidden', isLink);
                 linkGroup.classList.toggle('hidden', !isLink);
+                updateConfirmPreview();
             });
 
-            body.append(userGroup, linkGroup);
+            body.append(userGroup, linkGroup, confirmPreviewEl, activeListWrap);
+            updateConfirmPreview();
+            loadActiveSharesForModal();
         },
         onConfirm: async (close) => {
             let payload;
@@ -1056,6 +1084,10 @@ function shareFile(id, fileName) {
                 if (!email) {
                     showToast('Please enter a recipient email address.', 'error');
                     return false;
+                }
+                if (!verifiedRecipient || verifiedRecipient.email !== email.toLowerCase()) {
+                    const ok = await verifyRecipientAccount();
+                    if (!ok) return false;
                 }
                 payload = { shareType: 'USER', targetEmail: email, permission: permSelect.value };
             }
@@ -1080,7 +1112,7 @@ function shareFile(id, fileName) {
                         cancelText: 'Done',
                         buildBody: (b) => {
                             b.appendChild(fsEl('p', {
-                                text: 'Anyone with this link can download the file until ' + new Date(data.expiresAt).toLocaleString() + '.'
+                                text: 'Anyone with this view-only link can download the file until ' + new Date(data.expiresAt).toLocaleString() + '.'
                             }));
                             const out = fsEl('input');
                             out.type = 'text';
@@ -1100,7 +1132,7 @@ function shareFile(id, fileName) {
                     return false;
                 }
 
-                showToast('Shared with ' + data.sharedWithEmail + ' (' + data.permission + ').', 'success');
+                showToast('Shared "' + (fileName || 'file') + '" with ' + data.sharedWithEmail + ' (' + data.permission + ').', 'success');
                 return true;
             } catch (_) {
                 showToast('Network error while sharing file.', 'error');

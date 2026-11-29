@@ -12,6 +12,7 @@ import com.filesphere.util.FileUtils;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.InputStream;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
@@ -23,6 +24,9 @@ import java.util.stream.Collectors;
 
 @Service
 public class FileShareService {
+
+    public record ResolvedShareStream(InputStream stream, String fileName, String contentType, long sizeBytes) {
+    }
 
     // Default link lifetime if the caller doesn't specify one: 7 days.
     private static final int DEFAULT_LINK_EXPIRY_MINUTES = 7 * 24 * 60;
@@ -170,6 +174,32 @@ public class FileShareService {
      */
     @Transactional
     public Map<String, Object> resolveShareLink(String token) {
+        FileShare share = validateActiveShareLink(token);
+        File file = share.getFile();
+
+        String url = s3Service.generatePresignedDownloadUrl(file.getS3Key(), PRESIGNED_DOWNLOAD_VALIDITY, file.getOriginalName());
+        activityLogService.log(share.getSharedBy(), ActivityAction.DOWNLOAD,
+                "Shared link opened for \"" + file.getOriginalName() + "\"");
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("downloadUrl", url);
+        result.put("fileName", file.getOriginalName());
+        result.put("expiresInSeconds", PRESIGNED_DOWNLOAD_VALIDITY.getSeconds());
+        return result;
+    }
+
+    @Transactional
+    public ResolvedShareStream openShareLinkStream(String token) {
+        FileShare share = validateActiveShareLink(token);
+        File file = share.getFile();
+
+        InputStream stream = s3Service.getObjectStream(file.getS3Key());
+        activityLogService.log(share.getSharedBy(), ActivityAction.DOWNLOAD,
+                "Shared link downloaded for \"" + file.getOriginalName() + "\"");
+        return new ResolvedShareStream(stream, file.getOriginalName(), file.getContentType(), file.getSize());
+    }
+
+    private FileShare validateActiveShareLink(String token) {
         FileShare share = fileShareRepository.findByShareTokenAndRevokedFalse(token)
                 .orElseThrow(() -> new ShareLinkExpiredException("This link is invalid or has been revoked."));
 
@@ -181,16 +211,7 @@ public class FileShareService {
         if (file.isDeleted()) {
             throw new ShareLinkExpiredException("This file is no longer available.");
         }
-
-        String url = s3Service.generatePresignedDownloadUrl(file.getS3Key(), PRESIGNED_DOWNLOAD_VALIDITY, file.getOriginalName());
-        activityLogService.log(share.getSharedBy(), ActivityAction.DOWNLOAD,
-                "Shared link opened for \"" + file.getOriginalName() + "\"");
-
-        Map<String, Object> result = new LinkedHashMap<>();
-        result.put("downloadUrl", url);
-        result.put("fileName", file.getOriginalName());
-        result.put("expiresInSeconds", PRESIGNED_DOWNLOAD_VALIDITY.getSeconds());
-        return result;
+        return share;
     }
 
     private File getOwnedActiveFile(Long fileId, Long ownerId) {

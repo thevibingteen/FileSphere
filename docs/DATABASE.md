@@ -60,6 +60,7 @@ Tracks direct browser-to-S3 or local chunked uploads before final `File` / `File
 |---|---|
 | id PK | |
 | session_id | **unique**, UUID returned to client |
+| client_upload_id (nullable) | optional client queue item ID used to prevent duplicate session creation & double quota reservations |
 | owner_id FK→users | user uploading the bytes (`EDITOR` collaborator or file owner) |
 | quota_owner_id FK→users | account whose quota holds the active byte reservation |
 | target_file_id FK→files (nullable) | null for new file upload; set for new-version multipart upload |

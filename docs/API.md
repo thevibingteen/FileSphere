@@ -38,13 +38,14 @@ curl -X POST localhost:8080/api/auth/login -H "Content-Type: application/json" \
 | `POST /api/auth/logout` | any user | → 200 message; records activity. Real logout = client deletes token |
 | `GET /api/auth/me` | any user | → `{id,name,email,role}` |
 | `GET /api/users/me` | any user | → `{id,name,email,role,storageQuotaBytes,createdAt}` |
+| `GET /api/users/lookup?email=` | any user | verifies whether target FileSphere user exists before sharing → `{exists,selfShare,name?,email?,message?}` |
 | `PUT /api/users/me` | self | `{name}` → updated user |
 | `PUT /api/users/me/password` | self | `{currentPassword,newPassword(min 8)}` → 200; wrong current → 401 |
 
 ## Files (auth required)
 | Method & URL | Authorization | Request → Response |
 |---|---|---|
-| `GET /api/files/upload-config` | any user | → `{storageProvider,uploadMode,maxProxyUploadBytes,maxMultipartFileSizeBytes,partSizeBytes,allowedExtensions}` |
+| `GET /api/files/upload-config` | any user | → `{storageProvider,uploadMode,maxProxyUploadBytes,maxMultipartFileSizeBytes,partSizeBytes,allowedExtensions,storageQuotaBytes,storageUsedBytes,reservedBytes,remainingQuotaBytes,maxConcurrentSmallUploads,maxConcurrentLargeUploads,multipartPartConcurrency}` |
 | `POST /api/files/upload` | any user; folder must be yours | multipart: `file`, optional `folderId` → **201** FileResponse; errors 400 / 409 duplicate / 413 quota / 502 |
 | `GET /api/files` | own files only | query (all optional): `folderId`, `search`, `type` (`documents`\|`images`\|`videos`\|`archives`), `sortBy`=name\|date\|size, `sortDir`=asc\|desc → list. With `search`, whole drive is searched |
 | `GET /api/files/trash` | own | → list of trashed files |
@@ -64,8 +65,8 @@ Supports files up to `app.upload.multipart-max-file-size-bytes` (default **5 GB*
 
 | Method & URL | Authorization | Request → Response |
 |---|---|---|
-| `POST /api/files/multipart/init` | any user; folder must be yours | `{fileName,contentType,declaredSize,folderId?,expectedChecksum?}` → **201** `{sessionId,uploadId,objectKey,uploadMode,partSizeBytes,totalParts,expiresAt}` (reserves `declaredSize` against quota) |
-| `POST /api/files/{fileId}/versions/multipart/init` | owner, or EDITOR share | `{fileName,contentType,declaredSize,expectedChecksum?}` → **201** MultipartInitResponse (reserves against file owner's quota) |
+| `POST /api/files/multipart/init` | any user; folder must be yours | `{filename,contentType,size,folderId?,expectedChecksum?,fileLastModified?,clientUploadId?}` → **201** `{sessionId,uploadId,objectKey,uploadMode,partSizeBytes,totalParts,expiresAt}` (idempotent for matching active `clientUploadId`; reserves `size` against quota) |
+| `POST /api/files/{fileId}/versions/multipart/init` | owner, or EDITOR share | `{filename,contentType,size,expectedChecksum?,fileLastModified?,clientUploadId?}` → **201** MultipartInitResponse (reserves against file owner's quota) |
 | `POST /api/files/multipart/{sessionId}/parts` | session owner | `{partNumbers:[1,2,...]}` → `{sessionId,expiresInSeconds,urls:[{partNumber,url}]}` (`S3_PRESIGNED`: direct browser-to-S3 PUT URLs; `SERVER_CHUNKED`: backend chunk URLs) |
 | `PUT /api/files/multipart/{sessionId}/parts/{partNumber}` | session owner (`SERVER_CHUNKED` / `local` mode) | raw binary chunk stream → `{partNumber,eTag,sizeBytes}` |
 | `GET /api/files/multipart/active` | session owner | → list of active/paused/finalizing upload sessions reconciled against S3 `ListParts` |
@@ -102,9 +103,9 @@ curl "localhost:8080/api/files?type=videos&sortBy=size&sortDir=desc" -H "Authori
 ## Sharing (auth required)
 | Method & URL | Authorization | Request → Response |
 |---|---|---|
-| `POST /api/files/{id}/share` | owner | USER: `{"shareType":"USER","targetEmail":"b@x.com","permission":"VIEWER\|EDITOR"}` · LINK: `{"shareType":"LINK","expiryMinutes":60}` (default 7 days, max 30 days) → **201** ShareResponse (LINK includes `shareToken`) |
+| `POST /api/files/{id}/share` | owner | USER: `{"shareType":"USER","targetEmail":"b@x.com","permission":"VIEWER\|EDITOR"}` · LINK: `{"shareType":"LINK","expiryMinutes":60}` (VIEWER-only; default 7 days, max 30 days) → **201** ShareResponse (LINK includes `shareToken`) |
 | `GET /api/files/{id}/shares` | owner | active shares of this file |
-| `GET /api/shared` | self | files others shared **with me** |
+| `GET /api/shared` | self | files others shared **with me** (`{id,fileId,fileName,contentType,fileSize,currentVersion,sharedByName,sharedByEmail,shareType,permission,status,expiresAt,createdAt}`) |
 | `DELETE /api/shares/{id}` | whoever created it | revokes immediately |
 
 Link to give someone: `http://host/api/shared/links/{shareToken}`

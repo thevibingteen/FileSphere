@@ -11,8 +11,15 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.regex.Pattern;
+
 @Service
 public class UserService {
+
+    private static final Pattern SIMPLE_EMAIL = Pattern.compile("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$");
 
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
@@ -31,6 +38,38 @@ public class UserService {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
         return UserResponse.from(user);
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> lookupRecipientByEmail(Long requestingUserId, String rawEmail) {
+        if (rawEmail == null || rawEmail.isBlank()) {
+            throw new InvalidRequestException("Recipient email is required.");
+        }
+        String normalizedEmail = rawEmail.trim().toLowerCase();
+        if (!SIMPLE_EMAIL.matcher(normalizedEmail).matches()) {
+            throw new InvalidRequestException("Recipient email must be a valid email address.");
+        }
+
+        Optional<User> targetOpt = userRepository.findByEmail(normalizedEmail);
+        Map<String, Object> result = new LinkedHashMap<>();
+        if (targetOpt.isEmpty()) {
+            result.put("exists", false);
+            result.put("selfShare", false);
+            result.put("email", normalizedEmail);
+            result.put("message", "No FileSphere account found with that email.");
+            return result;
+        }
+
+        User target = targetOpt.get();
+        boolean selfShare = target.getId().equals(requestingUserId);
+        result.put("exists", true);
+        result.put("selfShare", selfShare);
+        result.put("name", target.getName());
+        result.put("email", target.getEmail());
+        if (selfShare) {
+            result.put("message", "You cannot share a file with yourself.");
+        }
+        return result;
     }
 
     @Transactional

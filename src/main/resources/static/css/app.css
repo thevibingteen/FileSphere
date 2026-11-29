@@ -1332,3 +1332,230 @@ button.small.btn-perm-delete:hover {
     gap: 6px;
     margin-top: 8px;
 }
+
+
+/* ---------- Phase 4F Multi-File Selection, Queue Center & Sharing Polish ---------- */
+.selection-panel,
+.upload-queue-center {
+    margin-top: 14px;
+    background: rgba(11, 16, 32, 0.72);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    padding: 14px;
+}
+
+.selection-panel-header,
+.queue-center-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.selection-panel-meta,
+.selection-panel-actions,
+.queue-center-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.selected-quota-summary,
+.queue-center-counters {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+}
+
+.queue-center-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text-main);
+    margin-bottom: 3px;
+}
+
+.queue-aggregate-progress {
+    margin-top: 10px;
+}
+
+.queue-summary-banner {
+    margin-top: 10px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    font-size: 12.5px;
+    font-weight: 500;
+}
+
+.queue-summary-banner.success {
+    background: var(--success-bg);
+    border: 1px solid rgba(52, 211, 153, 0.34);
+    color: #A7F3D0;
+}
+
+.queue-summary-banner.error {
+    background: var(--danger-bg);
+    border: 1px solid rgba(248, 113, 113, 0.36);
+    color: #FECACA;
+}
+
+.selected-files-list {
+    margin-top: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 260px;
+    overflow-y: auto;
+}
+
+.selected-file-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--surface-3);
+    border: 1px solid var(--border-subtle);
+}
+
+.selected-file-row.invalid {
+    border-color: rgba(248, 113, 113, 0.45);
+    background: rgba(248, 113, 113, 0.08);
+}
+
+.selected-file-row-main {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+}
+
+.selected-file-row-text {
+    min-width: 0;
+    flex: 1;
+}
+
+.selected-file-error {
+    margin-top: 4px;
+    font-size: 12px;
+    color: #FECACA;
+}
+
+.queue-items-grid {
+    margin-top: 12px;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+    gap: 10px;
+}
+
+.queue-item-card {
+    background: var(--surface-3);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 11px 12px;
+}
+
+.badge.danger {
+    background: var(--danger-bg);
+    color: #FECACA;
+    border: 1px solid rgba(248, 113, 113, 0.34);
+}
+
+.badge.muted {
+    background: rgba(154, 168, 199, 0.14);
+    color: var(--text-muted);
+    border: 1px solid rgba(154, 168, 199, 0.25);
+}
+
+.fs-dock-aggregate {
+    margin-bottom: 6px;
+}
+
+.shared-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 16px;
+}
+
+.shared-summary-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-subtle);
+    font-size: 13px;
+    color: var(--text-muted);
+}
+
+.share-lookup-row {
+    display: flex;
+    gap: 8px;
+    align-items: flex-end;
+    margin-top: 6px;
+}
+
+.share-lookup-row input {
+    margin-top: 0;
+    flex: 1;
+}
+
+.share-verify-status {
+    margin-top: 8px;
+    font-size: 12.5px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+}
+
+.share-verify-status.success {
+    background: var(--success-bg);
+    border-color: rgba(52, 211, 153, 0.34);
+    color: #A7F3D0;
+}
+
+.share-verify-status.error {
+    background: var(--danger-bg);
+    border-color: rgba(248, 113, 113, 0.36);
+    color: #FECACA;
+}
+
+.share-verify-status.info {
+    background: rgba(100, 124, 255, 0.12);
+    border-color: rgba(100, 124, 255, 0.28);
+    color: #D7E0FF;
+}
+
+.share-active-list {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.share-active-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: var(--surface-3);
+    border: 1px solid var(--border-subtle);
+    margin-top: 8px;
+    font-size: 12.5px;
+}
+
+@media (max-width: 640px) {
+    .queue-items-grid {
+        grid-template-columns: 1fr;
+    }
+    .selected-file-row {
+        flex-direction: column;
+        align-items: stretch;
+    }
+}
