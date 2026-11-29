@@ -1,7 +1,9 @@
 package com.filesphere.repository;
 
 import com.filesphere.entity.File;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -13,6 +15,10 @@ public interface FileRepository extends JpaRepository<File, Long> {
     // Same security pattern as FolderRepository: never trust a bare file
     // ID from the client -- always confirm it also belongs to this owner.
     Optional<File> findByIdAndOwnerId(Long id, Long ownerId);
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select f from File f where f.id = :id")
+    Optional<File> findByIdForUpdate(@Param("id") Long id);
 
     // Files sitting at the root of "My Drive" (no folder)
     List<File> findByOwnerIdAndFolderIsNullAndDeletedFalse(Long ownerId);
@@ -48,4 +54,18 @@ public interface FileRepository extends JpaRepository<File, Long> {
 
     @Query("select coalesce(sum(f.size), 0L) from File f where f.owner.id = :ownerId and f.deleted = false")
     long sumActiveSizeByOwner(@Param("ownerId") Long ownerId);
+
+    List<File> findTop5ByOwnerIdAndDeletedFalseOrderByCreatedAtDesc(Long ownerId);
+
+    @Query("select coalesce(sum(fv.size), 0L) from FileVersion fv where fv.id in (" +
+           "select min(fv2.id) from FileVersion fv2 where fv2.file.owner.id = :ownerId group by fv2.s3Key)")
+    long sumDistinctVersionBytesByOwner(@Param("ownerId") Long ownerId);
+
+    @Query("select coalesce(sum(f.size), 0L) from File f where f.owner.id = :ownerId " +
+           "and not exists (select 1 from FileVersion fv where fv.file = f and fv.s3Key = f.s3Key)")
+    long sumUnversionedFileBytesByOwner(@Param("ownerId") Long ownerId);
+
+    default long sumRetainedBytesByOwner(Long ownerId) {
+        return sumDistinctVersionBytesByOwner(ownerId) + sumUnversionedFileBytesByOwner(ownerId);
+    }
 }

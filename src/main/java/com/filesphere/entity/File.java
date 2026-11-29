@@ -85,6 +85,10 @@ public class File {
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;
 
+    @Version
+    @Column(name = "opt_lock_version")
+    private Long optLockVersion = 0L;
+
     public File() {
     }
 
@@ -184,5 +188,9 @@ public class File {
 
     public LocalDateTime getUpdatedAt() {
         return updatedAt;
+    }
+
+    public Long getOptLockVersion() {
+        return optLockVersion;
     }
 }

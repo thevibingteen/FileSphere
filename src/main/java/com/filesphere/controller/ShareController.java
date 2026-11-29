@@ -6,6 +6,7 @@ import com.filesphere.entity.SharePermission;
 import com.filesphere.exception.InvalidRequestException;
 import com.filesphere.security.CustomUserDetails;
 import com.filesphere.service.FileShareService;
+import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -30,7 +31,7 @@ public class ShareController {
     // Auth required: Yes. Authorization: only the owner may share their own file.
     @PostMapping("/api/files/{id}/share")
     public ResponseEntity<ShareResponse> share(@PathVariable Long id,
-                                                 @RequestBody ShareFileRequest request,
+                                                 @Valid @RequestBody ShareFileRequest request,
                                                  @AuthenticationPrincipal CustomUserDetails principal) {
         ShareResponse response;
 
@@ -44,7 +45,7 @@ public class ShareController {
             SharePermission permission = SharePermission.VIEWER;
             if (request.getPermission() != null) {
                 try {
-                    permission = SharePermission.valueOf(request.getPermission().toUpperCase());
+                    permission = SharePermission.valueOf(request.getPermission().trim().toUpperCase());
                 } catch (IllegalArgumentException e) {
                     throw new InvalidRequestException("permission must be VIEWER or EDITOR.");
                 }

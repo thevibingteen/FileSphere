@@ -3,7 +3,6 @@ package com.filesphere.service;
 import com.filesphere.dto.ActivityResponse;
 import com.filesphere.dto.DashboardResponse;
 import com.filesphere.dto.FileResponse;
-import com.filesphere.entity.File;
 import com.filesphere.entity.User;
 import com.filesphere.exception.ResourceNotFoundException;
 import com.filesphere.repository.ActivityLogRepository;
@@ -13,8 +12,8 @@ import com.filesphere.repository.FolderRepository;
 import com.filesphere.repository.UserRepository;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
-import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -39,19 +38,16 @@ public class DashboardService {
         this.activityLogRepository = activityLogRepository;
     }
 
+    @Transactional(readOnly = true)
     public DashboardResponse getDashboard(Long ownerId) {
         User user = userRepository.findById(ownerId)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
 
-        List<File> activeFiles = fileRepository.findByOwnerIdAndDeletedFalse(ownerId);
+        long totalFiles = fileRepository.countByOwnerIdAndDeletedFalse(ownerId);
+        long storageUsed = fileRepository.sumRetainedBytesByOwner(ownerId);
 
-        // Storage used is summed in Java for simplicity. At large scale
-        // this would become a database SUM() query instead.
-        long storageUsed = activeFiles.stream().mapToLong(File::getSize).sum();
-
-        List<FileResponse> recentFiles = activeFiles.stream()
-                .sorted(Comparator.comparing(File::getCreatedAt).reversed())
-                .limit(5)
+        List<FileResponse> recentFiles = fileRepository
+                .findTop5ByOwnerIdAndDeletedFalseOrderByCreatedAtDesc(ownerId).stream()
                 .map(FileResponse::from)
                 .collect(Collectors.toList());
 
@@ -62,7 +58,7 @@ public class DashboardService {
                 .collect(Collectors.toList());
 
         DashboardResponse response = new DashboardResponse();
-        response.setTotalFiles(activeFiles.size());
+        response.setTotalFiles(totalFiles);
         response.setTotalFolders(folderRepository.countByOwnerIdAndDeletedFalse(ownerId));
         response.setStorageUsedBytes(storageUsed);
         response.setStorageQuotaBytes(user.getStorageQuotaBytes());

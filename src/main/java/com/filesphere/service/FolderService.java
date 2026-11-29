@@ -10,6 +10,7 @@ import com.filesphere.repository.FileRepository;
 import com.filesphere.repository.FolderRepository;
 import com.filesphere.repository.UserRepository;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 import java.util.stream.Collectors;
@@ -32,6 +33,7 @@ public class FolderService {
         this.activityLogService = activityLogService;
     }
 
+    @Transactional
     public FolderResponse createFolder(Long ownerId, String name, Long parentFolderId) {
         User owner = userRepository.findById(ownerId)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
@@ -40,7 +42,7 @@ public class FolderService {
         if (parentFolderId != null) {
             // Ownership-checked lookup -- a user can't nest a folder inside
             // someone else's folder just by guessing its ID.
-            parent = folderRepository.findByIdAndOwnerId(parentFolderId, ownerId)
+            parent = folderRepository.findByIdAndOwnerIdAndDeletedFalse(parentFolderId, ownerId)
                     .orElseThrow(() -> new ResourceNotFoundException("Parent folder not found"));
         }
 
@@ -55,7 +57,12 @@ public class FolderService {
         return FolderResponse.from(saved);
     }
 
+    @Transactional(readOnly = true)
     public List<FolderResponse> listFolders(Long ownerId, Long parentFolderId) {
+        if (parentFolderId != null) {
+            folderRepository.findByIdAndOwnerIdAndDeletedFalse(parentFolderId, ownerId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Folder not found"));
+        }
         List<Folder> folders = (parentFolderId == null)
                 ? folderRepository.findByOwnerIdAndParentFolderIsNullAndDeletedFalse(ownerId)
                 : folderRepository.findByOwnerIdAndParentFolderIdAndDeletedFalse(ownerId, parentFolderId);
@@ -63,20 +70,23 @@ public class FolderService {
         return folders.stream().map(FolderResponse::from).collect(Collectors.toList());
     }
 
+    @Transactional(readOnly = true)
     public List<FolderResponse> listAllFolders(Long ownerId) {
         return folderRepository.findByOwnerIdAndDeletedFalse(ownerId).stream()
                 .map(FolderResponse::from)
                 .collect(Collectors.toList());
     }
 
+    @Transactional(readOnly = true)
     public FolderResponse getFolder(Long folderId, Long ownerId) {
-        Folder folder = folderRepository.findByIdAndOwnerId(folderId, ownerId)
+        Folder folder = folderRepository.findByIdAndOwnerIdAndDeletedFalse(folderId, ownerId)
                 .orElseThrow(() -> new ResourceNotFoundException("Folder not found"));
         return FolderResponse.from(folder);
     }
 
+    @Transactional
     public FolderResponse renameFolder(Long folderId, Long ownerId, String newName) {
-        Folder folder = folderRepository.findByIdAndOwnerId(folderId, ownerId)
+        Folder folder = folderRepository.findByIdAndOwnerIdAndDeletedFalse(folderId, ownerId)
                 .orElseThrow(() -> new ResourceNotFoundException("Folder not found"));
 
         folder.setName(newName.trim());
@@ -93,8 +103,9 @@ public class FolderService {
      * dangerous, surprising side effect. The user must move or delete the
      * contents first.
      */
+    @Transactional
     public void deleteFolder(Long folderId, Long ownerId) {
-        Folder folder = folderRepository.findByIdAndOwnerId(folderId, ownerId)
+        Folder folder = folderRepository.findByIdAndOwnerIdAndDeletedFalse(folderId, ownerId)
                 .orElseThrow(() -> new ResourceNotFoundException("Folder not found"));
 
         boolean hasFiles = !fileRepository.findByOwnerIdAndFolderIdAndDeletedFalse(ownerId, folderId).isEmpty();

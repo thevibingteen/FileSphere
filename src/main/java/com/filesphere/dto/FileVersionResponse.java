@@ -8,6 +8,7 @@ public class FileVersionResponse {
 
     private Long id;
     private int versionNumber;
+    private String contentType;
     private Long size;
     private String checksum;
     private LocalDateTime createdAt;
@@ -16,6 +17,7 @@ public class FileVersionResponse {
         FileVersionResponse dto = new FileVersionResponse();
         dto.id = version.getId();
         dto.versionNumber = version.getVersionNumber();
+        dto.contentType = version.getContentType();
         dto.size = version.getSize();
         dto.checksum = version.getChecksum();
         dto.createdAt = version.getCreatedAt();
@@ -28,6 +30,10 @@ public class FileVersionResponse {
 
     public int getVersionNumber() {
         return versionNumber;
+    }
+
+    public String getContentType() {
+        return contentType;
     }
 
     public Long getSize() {

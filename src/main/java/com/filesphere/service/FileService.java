@@ -2,6 +2,8 @@ package com.filesphere.service;
 
 import com.filesphere.dto.FileResponse;
 import com.filesphere.entity.ActivityAction;
+import com.filesphere.entity.FileShare;
+import com.filesphere.entity.FileVersion;
 import com.filesphere.entity.Folder;
 import com.filesphere.entity.SharePermission;
 import com.filesphere.entity.ShareType;
@@ -9,6 +11,8 @@ import com.filesphere.entity.User;
 import com.filesphere.exception.DuplicateFileException;
 import com.filesphere.exception.InvalidRequestException;
 import com.filesphere.exception.ResourceNotFoundException;
+import com.filesphere.exception.StorageException;
+import com.filesphere.exception.StorageQuotaExceededException;
 import com.filesphere.exception.UnauthorizedActionException;
 import com.filesphere.repository.FileRepository;
 import com.filesphere.repository.FileShareRepository;
@@ -16,14 +20,20 @@ import com.filesphere.repository.FileVersionRepository;
 import com.filesphere.repository.FolderRepository;
 import com.filesphere.repository.UserRepository;
 import com.filesphere.util.FileUtils;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.LocalDateTime;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
@@ -33,6 +43,8 @@ import java.util.stream.Collectors;
 
 @Service
 public class FileService {
+
+    private static final Logger log = LoggerFactory.getLogger(FileService.class);
 
     private final FileRepository fileRepository;
     private final FileVersionRepository fileVersionRepository;
@@ -64,15 +76,15 @@ public class FileService {
         this.activityLogService = activityLogService;
     }
 
+    @Transactional
     public FileResponse uploadFile(Long ownerId, MultipartFile multipartFile, Long folderId) {
-        User owner = userRepository.findById(ownerId)
-                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+        User owner = lockOwner(ownerId);
 
         Folder folder = null;
         if (folderId != null) {
-            // Ownership-checked -- a user can't upload into a folder that
-            // isn't theirs just by passing someone else's folder ID.
-            folder = folderRepository.findByIdAndOwnerId(folderId, ownerId)
+            // Ownership-checked active folder lookup -- a user can't upload into
+            // someone else's folder or a deleted folder.
+            folder = folderRepository.findByIdAndOwnerIdAndDeletedFalse(folderId, ownerId)
                     .orElseThrow(() -> new ResourceNotFoundException("Folder not found"));
         }
 
@@ -88,60 +100,66 @@ public class FileService {
         String checksum = FileUtils.sha256Hex(content);
 
         // DUPLICATE DETECTION: compare the SHA-256 hash against this
-        // user's other active files. Filename comparison alone would be
-        // useless here -- two files can share a name but differ in
-        // content, or have different names but be byte-for-byte
-        // identical. The hash is the only reliable way to tell.
-        // We check this BEFORE uploading to S3, so a detected duplicate
-        // never even gets sent to the bucket.
+        // user's other active files before uploading to storage.
         fileRepository.findFirstByOwnerIdAndChecksumAndDeletedFalse(ownerId, checksum)
                 .ifPresent(existing -> {
                     throw new DuplicateFileException("This file already exists.");
                 });
 
+        assertWithinQuota(owner, multipartFile.getSize());
+
         String safeName = FileUtils.sanitizeFilename(multipartFile.getOriginalFilename());
         String s3Key = FileUtils.buildS3Key(ownerId, folderId, safeName);
+        String normalizedContentType = FileUtils.normalizeContentType(multipartFile.getContentType());
 
-        String s3VersionId = s3Service.uploadObject(s3Key, content, multipartFile.getContentType());
+        String s3VersionId = s3Service.uploadObject(s3Key, content, normalizedContentType);
+        boolean syncRegistered = registerRollbackDelete(s3Key);
 
-        com.filesphere.entity.File file = new com.filesphere.entity.File();
-        file.setOriginalName(FileUtils.cleanDisplayName(multipartFile.getOriginalFilename()));
-        file.setS3Key(s3Key);
-        file.setContentType(multipartFile.getContentType());
-        file.setSize(multipartFile.getSize());
-        file.setChecksum(checksum);
-        file.setOwner(owner);
-        file.setFolder(folder);
-        file.setCurrentVersion(1);
+        try {
+            com.filesphere.entity.File file = new com.filesphere.entity.File();
+            file.setOriginalName(FileUtils.cleanDisplayName(multipartFile.getOriginalFilename()));
+            file.setS3Key(s3Key);
+            file.setContentType(normalizedContentType);
+            file.setSize(multipartFile.getSize());
+            file.setChecksum(checksum);
+            file.setOwner(owner);
+            file.setFolder(folder);
+            file.setCurrentVersion(1);
 
-        com.filesphere.entity.File saved = fileRepository.save(file);
+            com.filesphere.entity.File saved = fileRepository.save(file);
 
-        // Every file's history starts with a version 1 row, so "Version
-        // History" always has something to show, even for a brand-new file.
-        com.filesphere.entity.FileVersion firstVersion = new com.filesphere.entity.FileVersion();
-        firstVersion.setFile(saved);
-        firstVersion.setVersionNumber(1);
-        firstVersion.setS3Key(s3Key);
-        firstVersion.setS3VersionId(s3VersionId);
-        firstVersion.setSize(saved.getSize());
-        firstVersion.setChecksum(checksum);
-        fileVersionRepository.save(firstVersion);
+            // Every file's history starts with a version 1 row.
+            FileVersion firstVersion = new FileVersion();
+            firstVersion.setFile(saved);
+            firstVersion.setVersionNumber(1);
+            firstVersion.setS3Key(s3Key);
+            firstVersion.setS3VersionId(s3VersionId);
+            firstVersion.setContentType(normalizedContentType);
+            firstVersion.setSize(saved.getSize());
+            firstVersion.setChecksum(checksum);
+            fileVersionRepository.saveAndFlush(firstVersion);
 
-        activityLogService.log(owner, ActivityAction.UPLOAD, "Uploaded " + saved.getOriginalName());
+            activityLogService.log(owner, ActivityAction.UPLOAD, "Uploaded " + saved.getOriginalName());
 
-        return FileResponse.from(saved);
+            return FileResponse.from(saved);
+        } catch (RuntimeException ex) {
+            if (!syncRegistered) {
+                safeDeleteObject(s3Key);
+            }
+            throw ex;
+        }
     }
 
     /**
      * Lists files for the dashboard/browser.
      *  - If "search" is provided, we search the user's ENTIRE drive by
-     *    filename (ignoring folderId) -- that matches how search normally
-     *    behaves ("find it anywhere"), rather than only within one folder.
+     *    filename (ignoring folderId).
      *  - Otherwise we list exactly one folder level: root (folderId=null)
-     *    or a specific folder's direct contents.
+     *    or a specific active folder's direct contents.
      *  - "type" filters by file category/extension after that.
      *  - "sortBy"/"sortDir" control ordering.
      */
+    @Transactional(readOnly = true)
     public List<FileResponse> listFiles(Long ownerId, Long folderId, String search,
                                          String type, String sortBy, String sortDir) {
         List<com.filesphere.entity.File> files;
@@ -149,6 +167,8 @@ public class FileService {
         if (search != null && !search.isBlank()) {
             files = fileRepository.findByOwnerIdAndDeletedFalseAndOriginalNameContainingIgnoreCase(ownerId, search.trim());
         } else if (folderId != null) {
+            folderRepository.findByIdAndOwnerIdAndDeletedFalse(folderId, ownerId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Folder not found"));
             files = fileRepository.findByOwnerIdAndFolderIdAndDeletedFalse(ownerId, folderId);
         } else {
             files = fileRepository.findByOwnerIdAndFolderIsNullAndDeletedFalse(ownerId);
@@ -202,12 +222,13 @@ public class FileService {
         }
     }
 
+    @Transactional
     public FileResponse moveFile(Long fileId, Long ownerId, Long newFolderId) {
         com.filesphere.entity.File file = getOwnedFile(fileId, ownerId);
 
         Folder folder = null;
         if (newFolderId != null) {
-            folder = folderRepository.findByIdAndOwnerId(newFolderId, ownerId)
+            folder = folderRepository.findByIdAndOwnerIdAndDeletedFalse(newFolderId, ownerId)
                     .orElseThrow(() -> new ResourceNotFoundException("Folder not found"));
         }
 
@@ -218,21 +239,15 @@ public class FileService {
         return FileResponse.from(saved);
     }
 
+    @Transactional(readOnly = true)
     public FileResponse getFileMetadata(Long fileId, Long requestingUserId) {
         return FileResponse.from(getAccessibleFile(fileId, requestingUserId));
     }
 
     /**
-     * Fetches a file ONLY if it belongs to the given owner and is NOT in
-     * Trash. Used for actions that only the owner may perform: move,
-     * trash, restore-target-checks, share management, etc.
-     *
-     * If the file doesn't exist, belongs to someone else, OR is already
-     * in Trash, we throw the exact same "not found" error every time.
-     * This is deliberate: revealing "it exists but isn't yours" (403)
-     * versus "it doesn't exist" (404) would let an attacker fingerprint
-     * real file IDs just by watching which error code comes back.
+     * Fetches a file ONLY if it belongs to the given owner and is NOT in Trash.
      */
+    @Transactional(readOnly = true)
     public com.filesphere.entity.File getOwnedFile(Long fileId, Long ownerId) {
         com.filesphere.entity.File file = fileRepository.findByIdAndOwnerId(fileId, ownerId)
                 .orElseThrow(() -> new ResourceNotFoundException("File not found"));
@@ -243,14 +258,10 @@ public class FileService {
     }
 
     /**
-     * Fetches a file for VIEWING/DOWNLOADING purposes, allowing either:
-     *  - the owner, or
-     *  - someone the file has been actively (non-expired, non-revoked)
-     *    shared with directly (a USER-type share).
-     * This is the core of "a user must only access their own files unless
-     * a file has explicitly been shared with them" -- and it is enforced
-     * here on the server, never trusted from anything the client sends.
+     * Fetches a file for VIEWING/DOWNLOADING purposes, allowing either the owner
+     * or someone with an active USER-type share.
      */
+    @Transactional(readOnly = true)
     public com.filesphere.entity.File getAccessibleFile(Long fileId, Long requestingUserId) {
         com.filesphere.entity.File file = fileRepository.findById(fileId)
                 .orElseThrow(() -> new ResourceNotFoundException("File not found"));
@@ -279,10 +290,9 @@ public class FileService {
 
     /**
      * Fetches a file for UPLOADING A NEW VERSION: allowed for the owner, or
-     * for someone the file was shared with as EDITOR (and the share is
-     * active). A VIEWER gets a clear 403 (they can already see the file, so
-     * nothing is leaked); a stranger gets the same 404 as a missing file.
+     * an active EDITOR share.
      */
+    @Transactional(readOnly = true)
     public com.filesphere.entity.File getEditableFile(Long fileId, Long userId) {
         com.filesphere.entity.File file = fileRepository.findById(fileId)
                 .orElseThrow(() -> new ResourceNotFoundException("File not found"));
@@ -294,7 +304,7 @@ public class FileService {
         }
 
         LocalDateTime now = LocalDateTime.now();
-        Optional<com.filesphere.entity.FileShare> share = fileShareRepository.findByFileIdAndRevokedFalse(fileId).stream()
+        Optional<FileShare> share = fileShareRepository.findByFileIdAndRevokedFalse(fileId).stream()
                 .filter(s -> s.getShareType() == ShareType.USER
                         && s.getSharedWith() != null
                         && s.getSharedWith().getId().equals(userId)
@@ -310,6 +320,7 @@ public class FileService {
         return file;
     }
 
+    @Transactional
     public InputStream downloadFile(Long fileId, Long requestingUserId) {
         com.filesphere.entity.File file = getAccessibleFile(fileId, requestingUserId);
         User actor = userRepository.findById(requestingUserId)
@@ -319,14 +330,9 @@ public class FileService {
         return s3Service.getObjectStream(file.getS3Key());
     }
 
-    /**
-     * Delete = move to Trash. This ONLY flips a flag in MySQL
-     * (deleted=true, deletedAt=now). The S3 object is left completely
-     * untouched -- it still exists in the bucket, still costs storage,
-     * and is still there if the user changes their mind and restores it.
-     */
+    @Transactional
     public void trashFile(Long fileId, Long ownerId) {
-        com.filesphere.entity.File file = getOwnedFile(fileId, ownerId); // throws if already in Trash
+        com.filesphere.entity.File file = getOwnedFile(fileId, ownerId);
 
         file.setDeleted(true);
         file.setDeletedAt(LocalDateTime.now());
@@ -335,17 +341,29 @@ public class FileService {
         activityLogService.log(file.getOwner(), ActivityAction.DELETE, "Moved " + file.getOriginalName() + " to Trash");
     }
 
+    @Transactional(readOnly = true)
     public List<FileResponse> listTrash(Long ownerId) {
         return fileRepository.findByOwnerIdAndDeletedTrue(ownerId).stream()
                 .map(FileResponse::from)
                 .collect(Collectors.toList());
     }
 
+    @Transactional
     public FileResponse restoreFile(Long fileId, Long ownerId) {
+        lockOwner(ownerId);
         com.filesphere.entity.File file = getOwnedFileAnyState(fileId, ownerId);
 
         if (!file.isDeleted()) {
             throw new InvalidRequestException("This file is not in Trash.");
+        }
+
+        fileRepository.findFirstByOwnerIdAndChecksumAndDeletedFalse(ownerId, file.getChecksum())
+                .ifPresent(existing -> {
+                    throw new DuplicateFileException("An identical active file already exists.");
+                });
+
+        if (file.getFolder() != null && file.getFolder().isDeleted()) {
+            file.setFolder(null);
         }
 
         file.setDeleted(false);
@@ -357,18 +375,12 @@ public class FileService {
     }
 
     /**
-     * This is the ONLY place a file's S3 object is ever truly deleted.
-     * We deliberately require the file to already be in Trash first --
-     * this forces the two-step "soft delete, then permanent delete"
-     * safety flow; you cannot skip straight from an active file to
-     * permanently gone.
-     *
-     * IMPORTANT: every version of this file lives at its OWN distinct S3
-     * key (see FileVersionService.uploadNewVersion). If we only deleted
-     * the file's current key, every earlier version would be orphaned in
-     * S3 forever -- still costing storage, with nothing in MySQL
-     * pointing to it anymore. So we delete every version's S3 object.
+     * Permanently deletes a trashed file: removes sharing records, version history,
+     * and the file row inside the database transaction, then deletes all stored
+     * objects after commit so DB errors never prematurely delete storage and
+     * storage failures are surfaced rather than silently ignored.
      */
+    @Transactional
     public void permanentlyDeleteFile(Long fileId, Long ownerId) {
         com.filesphere.entity.File file = getOwnedFileAnyState(fileId, ownerId);
 
@@ -376,29 +388,110 @@ public class FileService {
             throw new InvalidRequestException("Move the file to Trash before permanently deleting it.");
         }
 
-        List<com.filesphere.entity.FileVersion> versions = fileVersionRepository.findByFileIdOrderByVersionNumberDesc(fileId);
+        List<FileVersion> versions = fileVersionRepository.findByFileIdOrderByVersionNumberDesc(fileId);
+        List<FileShare> shares = fileShareRepository.findByFileId(fileId);
 
         Set<String> allS3Keys = new HashSet<>();
         allS3Keys.add(file.getS3Key());
         versions.forEach(v -> allS3Keys.add(v.getS3Key()));
 
-        allS3Keys.forEach(s3Service::deleteObject);
-        fileVersionRepository.deleteAll(versions);
-        fileRepository.delete(file);
+        User owner = file.getOwner();
+        String originalName = file.getOriginalName();
 
-        activityLogService.log(file.getOwner(), ActivityAction.PERMANENT_DELETE, "Permanently deleted " + file.getOriginalName());
+        if (!shares.isEmpty()) {
+            fileShareRepository.deleteAll(shares);
+        }
+        if (!versions.isEmpty()) {
+            fileVersionRepository.deleteAll(versions);
+        }
+        fileRepository.delete(file);
+        fileRepository.flush();
+
+        activityLogService.log(owner, ActivityAction.PERMANENT_DELETE, "Permanently deleted " + originalName);
+
+        deleteObjectsAfterCommit(allS3Keys);
     }
 
-    /** Like getOwnedFile, but does NOT exclude files already in Trash -- used by restore/permanent-delete. */
     private com.filesphere.entity.File getOwnedFileAnyState(Long fileId, Long ownerId) {
         return fileRepository.findByIdAndOwnerId(fileId, ownerId)
                 .orElseThrow(() -> new ResourceNotFoundException("File not found"));
     }
 
+    User lockOwner(Long ownerId) {
+        return userRepository.findByIdForUpdate(ownerId)
+                .or(() -> userRepository.findById(ownerId))
+                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+    }
+
+    void assertWithinQuota(User owner, long additionalBytes) {
+        long currentUsed = fileRepository.sumRetainedBytesByOwner(owner.getId());
+        long quota = owner.getStorageQuotaBytes();
+        if (currentUsed > quota || additionalBytes > quota - currentUsed) {
+            throw new StorageQuotaExceededException(
+                    "Storage quota exceeded. Please permanently delete unused files to free space.");
+        }
+    }
+
+    boolean registerRollbackDelete(String s3Key) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    if (status != STATUS_COMMITTED) {
+                        safeDeleteObject(s3Key);
+                    }
+                }
+            });
+            return true;
+        }
+        return false;
+    }
+
+    void safeDeleteObject(String s3Key) {
+        try {
+            s3Service.deleteObject(s3Key);
+        } catch (RuntimeException ex) {
+            log.error("Failed to clean up orphaned storage object '{}'", s3Key, ex);
+        }
+    }
+
+    private void deleteObjectsAfterCommit(Collection<String> keys) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    deleteAllStorageKeys(keys);
+                }
+            });
+        } else {
+            deleteAllStorageKeys(keys);
+        }
+    }
+
+    private void deleteAllStorageKeys(Collection<String> keys) {
+        RuntimeException firstFailure = null;
+        for (String key : keys) {
+            try {
+                s3Service.deleteObject(key);
+            } catch (RuntimeException ex) {
+                log.error("Failed to delete storage object '{}' during permanent file deletion", key, ex);
+                if (firstFailure == null) {
+                    firstFailure = ex;
+                }
+            }
+        }
+        if (firstFailure != null) {
+            if (firstFailure instanceof StorageException storageException) {
+                throw storageException;
+            }
+            throw new StorageException("Failed to delete one or more stored objects.", firstFailure);
+        }
+    }
+
     /**
      * Shared by both a brand-new upload and a new-version upload -- the
-     * same type/size rules apply either way. Package-visible (not
-     * private) so FileVersionService can reuse it.
+     * same type/size rules apply either way. Package-visible so
+     * FileVersionService can reuse it.
      */
     void validateUploadedFile(MultipartFile file) {
         if (file == null || file.isEmpty()) {

@@ -14,9 +14,11 @@ import java.time.LocalDateTime;
  * older copy.
  */
 @Entity
-@Table(name = "file_versions", indexes = {
-        @Index(name = "idx_version_file", columnList = "file_id")
-})
+@Table(name = "file_versions",
+        uniqueConstraints = @UniqueConstraint(name = "uk_file_version_number", columnNames = {"file_id", "version_number"}),
+        indexes = {
+                @Index(name = "idx_version_file", columnList = "file_id")
+        })
 public class FileVersion {
 
     @Id
@@ -41,6 +43,9 @@ public class FileVersion {
 
     @Column(nullable = false)
     private Long size;
+
+    @Column(name = "content_type", length = 150)
+    private String contentType;
 
     @Column(nullable = false, length = 64)
     private String checksum;
@@ -100,6 +105,14 @@ public class FileVersion {
 
     public void setSize(Long size) {
         this.size = size;
+    }
+
+    public String getContentType() {
+        return contentType;
+    }
+
+    public void setContentType(String contentType) {
+        this.contentType = contentType;
     }
 
     public String getChecksum() {

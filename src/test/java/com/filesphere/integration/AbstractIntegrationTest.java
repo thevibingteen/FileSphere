@@ -33,6 +33,8 @@ abstract class AbstractIntegrationTest {
 
     @Autowired protected MockMvc mvc;
     @Autowired protected ObjectMapper objectMapper;
+    @Autowired protected com.filesphere.repository.UserRepository userRepository;
+    @Autowired protected com.filesphere.repository.FileRepository fileRepository;
 
     @MockBean protected S3Service s3Service;
 

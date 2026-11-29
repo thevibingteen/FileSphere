@@ -109,4 +109,20 @@ class FileShareServiceTest {
         // The raw S3 URL must only live for a few minutes (10 min in the current design).
         assertEquals(600L, result.get("expiresInSeconds"));
     }
+
+    @Test
+    void createShareLink_invalidExpiryMinutes_throwsInvalidRequest() {
+        org.junit.jupiter.api.Assertions.assertThrows(com.filesphere.exception.InvalidRequestException.class,
+                () -> service.createShareLink(10L, 1L, 0));
+        org.junit.jupiter.api.Assertions.assertThrows(com.filesphere.exception.InvalidRequestException.class,
+                () -> service.createShareLink(10L, 1L, -5));
+        org.junit.jupiter.api.Assertions.assertThrows(com.filesphere.exception.InvalidRequestException.class,
+                () -> service.createShareLink(10L, 1L, 43201));
+    }
+
+    @Test
+    void shareWithUser_invalidEmailFormat_throwsInvalidRequest() {
+        org.junit.jupiter.api.Assertions.assertThrows(com.filesphere.exception.InvalidRequestException.class,
+                () -> service.shareWithUser(10L, 1L, "not-an-email", com.filesphere.entity.SharePermission.VIEWER));
+    }
 }

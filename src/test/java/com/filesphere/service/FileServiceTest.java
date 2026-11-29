@@ -156,4 +156,161 @@ class FileServiceTest {
 
         assertThrows(ResourceNotFoundException.class, () -> fileService.getOwnedFile(10L, 2L));
     }
+
+    @Test
+    void upload_exceedingStorageQuota_throwsAndNeverUploads() {
+        com.filesphere.entity.User owner = new com.filesphere.entity.User();
+        owner.setId(1L);
+        owner.setStorageQuotaBytes(100L);
+
+        org.springframework.mock.web.MockMultipartFile upload =
+                new org.springframework.mock.web.MockMultipartFile("file", "notes.txt", "text/plain", new byte[30]);
+
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(owner));
+        when(fileRepository.findFirstByOwnerIdAndChecksumAndDeletedFalse(
+                org.mockito.ArgumentMatchers.eq(1L), org.mockito.ArgumentMatchers.anyString())).thenReturn(Optional.empty());
+        when(fileRepository.sumRetainedBytesByOwner(1L)).thenReturn(80L);
+
+        assertThrows(com.filesphere.exception.StorageQuotaExceededException.class,
+                () -> fileService.uploadFile(1L, upload, null));
+        org.mockito.Mockito.verify(s3Service, org.mockito.Mockito.never())
+                .uploadObject(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void upload_whenDbSaveFails_cleansUpStorageObject() {
+        com.filesphere.entity.User owner = new com.filesphere.entity.User();
+        owner.setId(1L);
+        owner.setStorageQuotaBytes(10_000L);
+
+        org.springframework.mock.web.MockMultipartFile upload =
+                new org.springframework.mock.web.MockMultipartFile("file", "notes.txt", "text/plain", "hello".getBytes());
+
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(owner));
+        when(fileRepository.findFirstByOwnerIdAndChecksumAndDeletedFalse(
+                org.mockito.ArgumentMatchers.eq(1L), org.mockito.ArgumentMatchers.anyString())).thenReturn(Optional.empty());
+        when(fileRepository.sumRetainedBytesByOwner(1L)).thenReturn(0L);
+        when(s3Service.uploadObject(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(byte[].class), org.mockito.ArgumentMatchers.anyString()))
+                .thenReturn("v1");
+        when(fileRepository.save(org.mockito.ArgumentMatchers.any(com.filesphere.entity.File.class)))
+                .thenThrow(new RuntimeException("DB write failed"));
+
+        assertThrows(RuntimeException.class, () -> fileService.uploadFile(1L, upload, null));
+        org.mockito.Mockito.verify(s3Service).deleteObject(org.mockito.ArgumentMatchers.anyString());
+    }
+
+    @Test
+    void restoreFile_whenIdenticalActiveFileExists_throwsDuplicateFileException() {
+        com.filesphere.entity.User owner = new com.filesphere.entity.User();
+        owner.setId(1L);
+
+        com.filesphere.entity.File trashed = new com.filesphere.entity.File();
+        trashed.setId(10L);
+        trashed.setOwner(owner);
+        trashed.setOriginalName("old.txt");
+        trashed.setChecksum("same-sha256");
+        trashed.setDeleted(true);
+
+        com.filesphere.entity.File activeCopy = new com.filesphere.entity.File();
+        activeCopy.setId(20L);
+        activeCopy.setOwner(owner);
+        activeCopy.setOriginalName("new.txt");
+        activeCopy.setChecksum("same-sha256");
+        activeCopy.setDeleted(false);
+
+        when(userRepository.findByIdForUpdate(1L)).thenReturn(Optional.of(owner));
+        when(fileRepository.findByIdAndOwnerId(10L, 1L)).thenReturn(Optional.of(trashed));
+        when(fileRepository.findFirstByOwnerIdAndChecksumAndDeletedFalse(1L, "same-sha256"))
+                .thenReturn(Optional.of(activeCopy));
+
+        assertThrows(com.filesphere.exception.DuplicateFileException.class, () -> fileService.restoreFile(10L, 1L));
+    }
+
+    @Test
+    void permanentlyDeleteFile_deletesSharesVersionsFileInOrder_thenDeletesStorage() {
+        com.filesphere.entity.User owner = new com.filesphere.entity.User();
+        owner.setId(1L);
+
+        com.filesphere.entity.File file = new com.filesphere.entity.File();
+        file.setId(10L);
+        file.setOwner(owner);
+        file.setOriginalName("notes.txt");
+        file.setS3Key("users/1/v2.txt");
+        file.setDeleted(true);
+
+        com.filesphere.entity.FileShare share = new com.filesphere.entity.FileShare();
+        share.setId(100L);
+        share.setFile(file);
+
+        com.filesphere.entity.FileVersion v1 = new com.filesphere.entity.FileVersion();
+        v1.setId(200L);
+        v1.setFile(file);
+        v1.setVersionNumber(1);
+        v1.setS3Key("users/1/v1.txt");
+
+        when(fileRepository.findByIdAndOwnerId(10L, 1L)).thenReturn(Optional.of(file));
+        when(fileShareRepository.findByFileId(10L)).thenReturn(java.util.List.of(share));
+        when(fileVersionRepository.findByFileIdOrderByVersionNumberDesc(10L)).thenReturn(java.util.List.of(v1));
+
+        fileService.permanentlyDeleteFile(10L, 1L);
+
+        org.mockito.InOrder inOrder = org.mockito.Mockito.inOrder(
+                fileShareRepository, fileVersionRepository, fileRepository, s3Service);
+        inOrder.verify(fileShareRepository).deleteAll(java.util.List.of(share));
+        inOrder.verify(fileVersionRepository).deleteAll(java.util.List.of(v1));
+        inOrder.verify(fileRepository).delete(file);
+        inOrder.verify(fileRepository).flush();
+        inOrder.verify(s3Service, org.mockito.Mockito.times(2)).deleteObject(org.mockito.ArgumentMatchers.anyString());
+        org.mockito.Mockito.verify(s3Service).deleteObject("users/1/v2.txt");
+        org.mockito.Mockito.verify(s3Service).deleteObject("users/1/v1.txt");
+    }
+
+    @Test
+    void permanentlyDeleteFile_whenDbFlushFails_doesNotDeleteStorage() {
+        com.filesphere.entity.User owner = new com.filesphere.entity.User();
+        owner.setId(1L);
+
+        com.filesphere.entity.File file = new com.filesphere.entity.File();
+        file.setId(10L);
+        file.setOwner(owner);
+        file.setOriginalName("notes.txt");
+        file.setS3Key("users/1/v1.txt");
+        file.setDeleted(true);
+
+        when(fileRepository.findByIdAndOwnerId(10L, 1L)).thenReturn(Optional.of(file));
+        when(fileShareRepository.findByFileId(10L)).thenReturn(java.util.List.of());
+        when(fileVersionRepository.findByFileIdOrderByVersionNumberDesc(10L)).thenReturn(java.util.List.of());
+        org.mockito.Mockito.doThrow(new RuntimeException("FK failure")).when(fileRepository).flush();
+
+        assertThrows(RuntimeException.class, () -> fileService.permanentlyDeleteFile(10L, 1L));
+        org.mockito.Mockito.verify(s3Service, org.mockito.Mockito.never()).deleteObject(org.mockito.ArgumentMatchers.anyString());
+    }
+
+    @Test
+    void permanentlyDeleteFile_whenStorageDeleteFails_attemptsAllKeysAndThrowsStorageException() {
+        com.filesphere.entity.User owner = new com.filesphere.entity.User();
+        owner.setId(1L);
+
+        com.filesphere.entity.File file = new com.filesphere.entity.File();
+        file.setId(10L);
+        file.setOwner(owner);
+        file.setOriginalName("notes.txt");
+        file.setS3Key("users/1/v2.txt");
+        file.setDeleted(true);
+
+        com.filesphere.entity.FileVersion v1 = new com.filesphere.entity.FileVersion();
+        v1.setId(200L);
+        v1.setFile(file);
+        v1.setVersionNumber(1);
+        v1.setS3Key("users/1/v1.txt");
+
+        when(fileRepository.findByIdAndOwnerId(10L, 1L)).thenReturn(Optional.of(file));
+        when(fileShareRepository.findByFileId(10L)).thenReturn(java.util.List.of());
+        when(fileVersionRepository.findByFileIdOrderByVersionNumberDesc(10L)).thenReturn(java.util.List.of(v1));
+        org.mockito.Mockito.doThrow(new RuntimeException("S3 down")).when(s3Service).deleteObject("users/1/v2.txt");
+
+        assertThrows(com.filesphere.exception.StorageException.class, () -> fileService.permanentlyDeleteFile(10L, 1L));
+        org.mockito.Mockito.verify(s3Service).deleteObject("users/1/v2.txt");
+        org.mockito.Mockito.verify(s3Service).deleteObject("users/1/v1.txt");
+    }
 }

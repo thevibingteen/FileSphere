@@ -87,6 +87,18 @@ public final class FileUtils {
         return name;
     }
 
+    /** Trims a MIME content type to fit the database column and maps blanks to null. */
+    public static String normalizeContentType(String contentType) {
+        if (contentType == null) {
+            return null;
+        }
+        String trimmed = contentType.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        return trimmed.length() > 150 ? trimmed.substring(0, 150) : trimmed;
+    }
+
     /** Generates a long, random, URL-safe token for public share links. */
     public static String generateShareToken() {
         return UUID.randomUUID().toString().replace("-", "")

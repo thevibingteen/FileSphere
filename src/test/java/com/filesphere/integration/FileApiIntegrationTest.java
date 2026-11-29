@@ -428,4 +428,394 @@ class FileApiIntegrationTest extends AbstractIntegrationTest {
                 .andReturn();
         return ((Number) JsonPath.read(r.getResponse().getContentAsString(), "$.id")).longValue();
     }
+
+    // ---------------- Phase 2 reliability regressions ----------------
+
+    @Test
+    void permanentDelete_withActiveAndRevokedShares_succeedsAndRemovesShares() throws Exception {
+        TestUser alice = registerUser("Alice");
+        TestUser bob = registerUser("Bob");
+        TestUser carol = registerUser("Carol");
+        long fileId = uploadTextFile(alice, "shared-perm.txt", uniqueContent());
+
+        // Active USER share with Bob
+        mvc.perform(post("/api/files/" + fileId + "/share").header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("shareType", "USER", "targetEmail", bob.email(), "permission", "VIEWER"))))
+                .andExpect(status().isCreated());
+
+        // Revoked USER share with Carol
+        MvcResult carolShare = mvc.perform(post("/api/files/" + fileId + "/share").header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("shareType", "USER", "targetEmail", carol.email(), "permission", "EDITOR"))))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long carolShareId = ((Number) JsonPath.read(carolShare.getResponse().getContentAsString(), "$.id")).longValue();
+        mvc.perform(delete("/api/shares/" + carolShareId).header("Authorization", alice.bearer()))
+                .andExpect(status().isOk());
+
+        // Active + revoked LINK shares
+        mvc.perform(post("/api/files/" + fileId + "/share").header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"shareType\":\"LINK\",\"expiryMinutes\":60}"))
+                .andExpect(status().isCreated());
+
+        MvcResult linkShare = mvc.perform(post("/api/files/" + fileId + "/share").header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"shareType\":\"LINK\",\"expiryMinutes\":30}"))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long linkShareId = ((Number) JsonPath.read(linkShare.getResponse().getContentAsString(), "$.id")).longValue();
+        mvc.perform(delete("/api/shares/" + linkShareId).header("Authorization", alice.bearer()))
+                .andExpect(status().isOk());
+
+        // Move to Trash and permanently delete without FK constraint failures
+        mvc.perform(delete("/api/files/" + fileId).header("Authorization", alice.bearer()))
+                .andExpect(status().isOk());
+        mvc.perform(delete("/api/files/" + fileId + "/permanent").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk());
+
+        verify(s3Service).deleteObject(anyString());
+        mvc.perform(get("/api/files/trash").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(0)));
+        mvc.perform(get("/api/shared").header("Authorization", bob.bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(0)));
+    }
+
+    @Test
+    void deletedFolders_rejectAllOperations_andRestoringFileInDeletedFolderRestoresToRoot() throws Exception {
+        TestUser alice = registerUser("Alice");
+        String a = alice.bearer();
+
+        long deletedFolder = createFolder(alice, "OldFolder");
+        long existingFile = uploadTextFile(alice, "loose.txt", uniqueContent());
+        mvc.perform(delete("/api/folders/" + deletedFolder).header("Authorization", a))
+                .andExpect(status().isOk());
+
+        // Creating subfolder, uploading, moving, getting, renaming, deleting, listing inside deleted folder all return 404
+        mvc.perform(post("/api/folders").header("Authorization", a)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Child\",\"parentFolderId\":" + deletedFolder + "}"))
+                .andExpect(status().isNotFound());
+
+        MockMultipartFile inDeleted = new MockMultipartFile("file", "blocked.txt", "text/plain", uniqueContent().getBytes());
+        mvc.perform(multipart("/api/files/upload").file(inDeleted)
+                        .param("folderId", String.valueOf(deletedFolder))
+                        .header("Authorization", a))
+                .andExpect(status().isNotFound());
+
+        mvc.perform(put("/api/files/" + existingFile + "/move").header("Authorization", a)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"folderId\":" + deletedFolder + "}"))
+                .andExpect(status().isNotFound());
+
+        mvc.perform(get("/api/folders/" + deletedFolder).header("Authorization", a))
+                .andExpect(status().isNotFound());
+        mvc.perform(put("/api/folders/" + deletedFolder).header("Authorization", a)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Resurrected\"}"))
+                .andExpect(status().isNotFound());
+        mvc.perform(delete("/api/folders/" + deletedFolder).header("Authorization", a))
+                .andExpect(status().isNotFound());
+        mvc.perform(get("/api/folders").param("parentId", String.valueOf(deletedFolder)).header("Authorization", a))
+                .andExpect(status().isNotFound());
+        mvc.perform(get("/api/files").param("folderId", String.valueOf(deletedFolder)).header("Authorization", a))
+                .andExpect(status().isNotFound());
+        mvc.perform(get("/api/folders/all").header("Authorization", a))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(0)));
+
+        // Upload file into active folder -> trash file -> delete folder -> restore file -> lands in root (folder == null)
+        long tempFolder = createFolder(alice, "TempFolder");
+        MockMultipartFile inside = new MockMultipartFile("file", "orphan-candidate.txt", "text/plain", uniqueContent().getBytes());
+        MvcResult uploaded = mvc.perform(multipart("/api/files/upload").file(inside)
+                        .param("folderId", String.valueOf(tempFolder))
+                        .header("Authorization", a))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long fileInFolderId = ((Number) JsonPath.read(uploaded.getResponse().getContentAsString(), "$.id")).longValue();
+
+        mvc.perform(delete("/api/files/" + fileInFolderId).header("Authorization", a))
+                .andExpect(status().isOk());
+        mvc.perform(delete("/api/folders/" + tempFolder).header("Authorization", a))
+                .andExpect(status().isOk());
+
+        mvc.perform(post("/api/files/" + fileInFolderId + "/restore").header("Authorization", a))
+                .andExpect(status().isOk());
+
+        com.filesphere.entity.File restored = fileRepository.findById(fileInFolderId).orElseThrow();
+        org.junit.jupiter.api.Assertions.assertNull(restored.getFolder());
+        org.junit.jupiter.api.Assertions.assertFalse(restored.isDeleted());
+
+        mvc.perform(get("/api/files").header("Authorization", a))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(2)));
+    }
+
+    @Test
+    void versionHistory_savesAndRestoresContentType_andConcurrentUploadsProduceUniqueVersions() throws Exception {
+        TestUser alice = registerUser("Alice");
+        String a = alice.bearer();
+
+        byte[] v1Bytes = "plain text v1".getBytes();
+        long fileId = uploadTextFile(alice, "doc.txt", "plain text v1");
+
+        byte[] v2Bytes = "%PDF-1.4 fake pdf bytes".getBytes();
+        MockMultipartFile v2Part = new MockMultipartFile("file", "doc.pdf", "application/pdf", v2Bytes);
+        mvc.perform(multipart("/api/files/" + fileId + "/versions").file(v2Part).header("Authorization", a))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.currentVersion").value(2))
+                .andExpect(jsonPath("$.contentType").value("application/pdf"));
+
+        when(s3Service.getObjectStream(anyString())).thenAnswer(inv -> new ByteArrayInputStream(v2Bytes));
+        mvc.perform(get("/api/files/" + fileId + "/download").header("Authorization", a))
+                .andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
+                        .string("Content-Type", containsString("application/pdf")));
+
+        MvcResult versionsRes = mvc.perform(get("/api/files/" + fileId + "/versions").header("Authorization", a))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(2)))
+                .andExpect(jsonPath("$[0].versionNumber").value(2))
+                .andExpect(jsonPath("$[0].contentType").value("application/pdf"))
+                .andExpect(jsonPath("$[1].versionNumber").value(1))
+                .andExpect(jsonPath("$[1].contentType").value("text/plain"))
+                .andReturn();
+
+        long v1Id = ((Number) JsonPath.read(versionsRes.getResponse().getContentAsString(), "$[1].id")).longValue();
+
+        // Restore v1 -> currentVersion 3 and contentType back to text/plain
+        mvc.perform(post("/api/files/" + fileId + "/versions/" + v1Id + "/restore").header("Authorization", a))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.currentVersion").value(3))
+                .andExpect(jsonPath("$.contentType").value("text/plain"));
+
+        mvc.perform(get("/api/files/" + fileId).header("Authorization", a))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.contentType").value("text/plain"));
+
+        when(s3Service.getObjectStream(anyString())).thenAnswer(inv -> new ByteArrayInputStream(v1Bytes));
+        mvc.perform(get("/api/files/" + fileId + "/download").header("Authorization", a))
+                .andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
+                        .string("Content-Type", containsString("text/plain")));
+
+        // Concurrent version uploads should serialize cleanly into distinct version numbers 4..7
+        int threads = 4;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        java.util.concurrent.CountDownLatch startGate = new java.util.concurrent.CountDownLatch(1);
+        java.util.List<java.util.concurrent.Future<Integer>> futures = new java.util.ArrayList<>();
+
+        for (int i = 0; i < threads; i++) {
+            final int idx = i;
+            futures.add(pool.submit(() -> {
+                startGate.await();
+                MockMultipartFile ver = new MockMultipartFile(
+                        "file", "doc.txt", "text/plain", ("concurrent-ver-" + idx + "-" + System.nanoTime()).getBytes());
+                return mvc.perform(multipart("/api/files/" + fileId + "/versions").file(ver).header("Authorization", a))
+                        .andReturn().getResponse().getStatus();
+            }));
+        }
+        startGate.countDown();
+        for (java.util.concurrent.Future<Integer> f : futures) {
+            org.junit.jupiter.api.Assertions.assertEquals(201, f.get(15, java.util.concurrent.TimeUnit.SECONDS));
+        }
+        pool.shutdown();
+
+        MvcResult finalVersions = mvc.perform(get("/api/files/" + fileId + "/versions").header("Authorization", a))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(7)))
+                .andReturn();
+
+        java.util.List<Integer> nums = JsonPath.read(finalVersions.getResponse().getContentAsString(), "$[*].versionNumber");
+        org.junit.jupiter.api.Assertions.assertEquals(java.util.List.of(7, 6, 5, 4, 3, 2, 1), nums);
+    }
+
+    @Test
+    void restoreFile_whenIdenticalActiveFileExists_returns409Conflict() throws Exception {
+        TestUser alice = registerUser("Alice");
+        String a = alice.bearer();
+        String sameContent = uniqueContent();
+
+        long firstId = uploadTextFile(alice, "first.txt", sameContent);
+        mvc.perform(delete("/api/files/" + firstId).header("Authorization", a))
+                .andExpect(status().isOk());
+
+        // Uploading identical bytes while first copy is in Trash is allowed
+        uploadTextFile(alice, "second.txt", sameContent);
+
+        // Restoring the trashed duplicate must now conflict (409)
+        mvc.perform(post("/api/files/" + firstId + "/restore").header("Authorization", a))
+                .andExpect(status().isConflict());
+    }
+
+    @Test
+    void storageQuota_enforcedAcrossVersionsTrashDeduplicationDeleteDashboardAndConcurrency() throws Exception {
+        TestUser alice = registerUser("Alice");
+        String a = alice.bearer();
+        com.filesphere.entity.User aliceEntity = userRepository.findById(alice.id()).orElseThrow();
+        aliceEntity.setStorageQuotaBytes(100L);
+        userRepository.save(aliceEntity);
+
+        // 1) Upload 40 bytes -> retained = 40
+        byte[] v1Data = "1".repeat(40).getBytes();
+        MockMultipartFile f1 = new MockMultipartFile("file", "f1.txt", "text/plain", v1Data);
+        MvcResult up1 = mvc.perform(multipart("/api/files/upload").file(f1).header("Authorization", a))
+                .andExpect(status().isCreated())
+                .andReturn();
+        long fileId = ((Number) JsonPath.read(up1.getResponse().getContentAsString(), "$.id")).longValue();
+
+        // 2) Upload 30-byte v2 -> retained = 70
+        MockMultipartFile v2 = new MockMultipartFile("file", "f1.txt", "text/plain", "2".repeat(30).getBytes());
+        mvc.perform(multipart("/api/files/" + fileId + "/versions").file(v2).header("Authorization", a))
+                .andExpect(status().isCreated());
+
+        // 3) Restore v1 (creates v3 referencing v1's s3Key) -> retained must stay 70 (no double-counting)
+        MvcResult verList = mvc.perform(get("/api/files/" + fileId + "/versions").header("Authorization", a))
+                .andExpect(status().isOk())
+                .andReturn();
+        long v1Id = ((Number) JsonPath.read(verList.getResponse().getContentAsString(), "$[1].id")).longValue();
+        mvc.perform(post("/api/files/" + fileId + "/versions/" + v1Id + "/restore").header("Authorization", a))
+                .andExpect(status().isOk());
+
+        mvc.perform(get("/api/dashboard").header("Authorization", a))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.storageUsedBytes").value(70))
+                .andExpect(jsonPath("$.storageQuotaBytes").value(100));
+
+        // 4) 35-byte upload (70 + 35 > 100) and 35-byte version upload both return 413
+        MockMultipartFile tooMuch = new MockMultipartFile("file", "over.txt", "text/plain", "3".repeat(35).getBytes());
+        mvc.perform(multipart("/api/files/upload").file(tooMuch).header("Authorization", a))
+                .andExpect(status().isPayloadTooLarge());
+        mvc.perform(multipart("/api/files/" + fileId + "/versions").file(tooMuch).header("Authorization", a))
+                .andExpect(status().isPayloadTooLarge());
+
+        // 5) Moving to Trash still counts retained storage against quota (still 70 bytes used -> 413)
+        mvc.perform(delete("/api/files/" + fileId).header("Authorization", a))
+                .andExpect(status().isOk());
+        mvc.perform(multipart("/api/files/upload").file(tooMuch).header("Authorization", a))
+                .andExpect(status().isPayloadTooLarge());
+        mvc.perform(get("/api/dashboard").header("Authorization", a))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.storageUsedBytes").value(70));
+
+        // 6) Permanent delete frees storage -> 90-byte upload succeeds and dashboard reflects 90 bytes
+        mvc.perform(delete("/api/files/" + fileId + "/permanent").header("Authorization", a))
+                .andExpect(status().isOk());
+        MockMultipartFile f90 = new MockMultipartFile("file", "big90.txt", "text/plain", "9".repeat(90).getBytes());
+        mvc.perform(multipart("/api/files/upload").file(f90).header("Authorization", a))
+                .andExpect(status().isCreated());
+        mvc.perform(get("/api/dashboard").header("Authorization", a))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.storageUsedBytes").value(90));
+
+        // 7) Concurrent uploads respect quota atomically (3 concurrent 60-byte uploads vs 100-byte quota)
+        TestUser bob = registerUser("Bob");
+        com.filesphere.entity.User bobEntity = userRepository.findById(bob.id()).orElseThrow();
+        bobEntity.setStorageQuotaBytes(100L);
+        userRepository.save(bobEntity);
+
+        int threads = 3;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        java.util.concurrent.CountDownLatch startGate = new java.util.concurrent.CountDownLatch(1);
+        java.util.List<java.util.concurrent.Future<Integer>> statuses = new java.util.ArrayList<>();
+
+        for (int i = 0; i < threads; i++) {
+            final int idx = i;
+            statuses.add(pool.submit(() -> {
+                startGate.await();
+                byte[] payload = (idx + "x".repeat(59)).getBytes();
+                MockMultipartFile part = new MockMultipartFile("file", "c" + idx + ".txt", "text/plain", payload);
+                return mvc.perform(multipart("/api/files/upload").file(part).header("Authorization", bob.bearer()))
+                        .andReturn().getResponse().getStatus();
+            }));
+        }
+        startGate.countDown();
+        int created = 0;
+        int rejected = 0;
+        for (java.util.concurrent.Future<Integer> s : statuses) {
+            int code = s.get(15, java.util.concurrent.TimeUnit.SECONDS);
+            if (code == 201) {
+                created++;
+            } else if (code == 413) {
+                rejected++;
+            }
+        }
+        pool.shutdown();
+
+        org.junit.jupiter.api.Assertions.assertEquals(1, created);
+        org.junit.jupiter.api.Assertions.assertEquals(2, rejected);
+        mvc.perform(get("/api/dashboard").header("Authorization", bob.bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.storageUsedBytes").value(60));
+    }
+
+    @Test
+    void activityPagination_validatesParamsAndPreservesResponseList() throws Exception {
+        TestUser alice = registerUser("Alice");
+        String a = alice.bearer();
+        uploadTextFile(alice, "act1.txt", uniqueContent());
+        uploadTextFile(alice, "act2.txt", uniqueContent());
+
+        mvc.perform(get("/api/activity").param("page", "-1").param("size", "10").header("Authorization", a))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get("/api/activity").param("page", "0").param("size", "0").header("Authorization", a))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get("/api/activity").param("page", "0").param("size", "101").header("Authorization", a))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get("/api/activity").param("page", "abc").param("size", "10").header("Authorization", a))
+                .andExpect(status().isBadRequest());
+
+        mvc.perform(get("/api/activity").param("page", "0").param("size", "1").header("Authorization", a))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)));
+    }
+
+    @Test
+    void shareValidation_rejectsInvalidPayloads_andEditorPermissionAllowsVersionUpload() throws Exception {
+        TestUser alice = registerUser("Alice");
+        TestUser bob = registerUser("Bob");
+        long fileId = uploadTextFile(alice, "collab.txt", uniqueContent());
+
+        mvc.perform(post("/api/files/" + fileId + "/share").header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"shareType\":\"   \"}"))
+                .andExpect(status().isBadRequest());
+
+        mvc.perform(post("/api/files/" + fileId + "/share").header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"shareType\":\"USER\",\"targetEmail\":\"not-an-email\"}"))
+                .andExpect(status().isBadRequest());
+
+        mvc.perform(post("/api/files/" + fileId + "/share").header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"shareType\":\"LINK\",\"expiryMinutes\":0}"))
+                .andExpect(status().isBadRequest());
+
+        mvc.perform(post("/api/files/" + fileId + "/share").header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"shareType\":\"LINK\",\"expiryMinutes\":-1}"))
+                .andExpect(status().isBadRequest());
+
+        mvc.perform(post("/api/files/" + fileId + "/share").header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"shareType\":\"LINK\",\"expiryMinutes\":43201}"))
+                .andExpect(status().isBadRequest());
+
+        // Grant EDITOR permission -> Bob can upload a new version
+        mvc.perform(post("/api/files/" + fileId + "/share").header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                Map.of("shareType", "USER", "targetEmail", bob.email(), "permission", "EDITOR"))))
+                .andExpect(status().isCreated());
+
+        MockMultipartFile bobEdit = new MockMultipartFile("file", "collab.txt", "text/plain", uniqueContent().getBytes());
+        mvc.perform(multipart("/api/files/" + fileId + "/versions").file(bobEdit).header("Authorization", bob.bearer()))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.currentVersion").value(2));
+    }
 }

@@ -19,6 +19,8 @@ public interface FolderRepository extends JpaRepository<Folder, Long> {
     // just by guessing/incrementing an ID in a URL like /api/folders/17.
     Optional<Folder> findByIdAndOwnerId(Long id, Long ownerId);
 
+    Optional<Folder> findByIdAndOwnerIdAndDeletedFalse(Long id, Long ownerId);
+
     // Used by the dashboard.
     long countByOwnerIdAndDeletedFalse(Long ownerId);
 

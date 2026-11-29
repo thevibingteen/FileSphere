@@ -12,6 +12,8 @@ public interface FileShareRepository extends JpaRepository<FileShare, Long> {
     List<FileShare> findBySharedWithIdAndRevokedFalse(Long sharedWithId);
 
     // All shares the owner created for one specific file (to list/manage them)
+    List<FileShare> findByFileId(Long fileId);
+
     List<FileShare> findByFileIdAndRevokedFalse(Long fileId);
 
     // Look up a public share link by its token (used when someone opens

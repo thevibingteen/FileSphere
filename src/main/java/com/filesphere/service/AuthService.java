@@ -14,6 +14,7 @@ import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class AuthService {
@@ -36,6 +37,7 @@ public class AuthService {
         this.activityLogService = activityLogService;
     }
 
+    @Transactional
     public AuthResponse register(RegisterRequest request) {
         String normalizedEmail = request.getEmail().trim().toLowerCase();
 
@@ -57,6 +59,7 @@ public class AuthService {
         return new AuthResponse(token, saved.getId(), saved.getName(), saved.getEmail(), saved.getRole().name());
     }
 
+    @Transactional
     public AuthResponse login(LoginRequest request) {
         String normalizedEmail = request.getEmail().trim().toLowerCase();
 
@@ -77,6 +80,7 @@ public class AuthService {
         return new AuthResponse(token, user.getId(), user.getName(), user.getEmail(), user.getRole().name());
     }
 
+    @Transactional
     public void logLogout(User user) {
         activityLogService.log(user, ActivityAction.LOGOUT, "User logged out");
     }

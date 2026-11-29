@@ -10,6 +10,7 @@ import com.filesphere.repository.FileShareRepository;
 import com.filesphere.repository.UserRepository;
 import com.filesphere.util.FileUtils;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -17,6 +18,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Service
@@ -32,6 +34,7 @@ public class FileShareService {
     // share link. Deliberately short -- the LONG-lived, revocable part is
     // our own token in the database, not the raw AWS URL.
     private static final Duration PRESIGNED_DOWNLOAD_VALIDITY = Duration.ofMinutes(10);
+    private static final Pattern SIMPLE_EMAIL = Pattern.compile("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$");
 
     private final FileShareRepository fileShareRepository;
     private final FileRepository fileRepository;
@@ -51,10 +54,17 @@ public class FileShareService {
         this.activityLogService = activityLogService;
     }
 
+    @Transactional
     public ShareResponse shareWithUser(Long fileId, Long ownerId, String targetEmail, SharePermission permission) {
-        File file = getOwnedActiveFile(fileId, ownerId);
-
+        if (targetEmail == null || targetEmail.isBlank()) {
+            throw new InvalidRequestException("targetEmail is required for a USER share.");
+        }
         String normalizedEmail = targetEmail.trim().toLowerCase();
+        if (!SIMPLE_EMAIL.matcher(normalizedEmail).matches()) {
+            throw new InvalidRequestException("targetEmail must be a valid email address.");
+        }
+
+        File file = getOwnedActiveFile(fileId, ownerId);
         User target = userRepository.findByEmail(normalizedEmail)
                 .orElseThrow(() -> new ResourceNotFoundException("No FileSphere user found with that email."));
 
@@ -84,11 +94,15 @@ public class FileShareService {
         return ShareResponse.from(saved);
     }
 
+    @Transactional
     public ShareResponse createShareLink(Long fileId, Long ownerId, Integer expiryMinutes) {
+        if (expiryMinutes != null && (expiryMinutes < 1 || expiryMinutes > MAX_LINK_EXPIRY_MINUTES)) {
+            throw new InvalidRequestException("expiryMinutes must be between 1 and " + MAX_LINK_EXPIRY_MINUTES + ".");
+        }
+
         File file = getOwnedActiveFile(fileId, ownerId);
 
-        int minutes = (expiryMinutes != null && expiryMinutes > 0) ? expiryMinutes : DEFAULT_LINK_EXPIRY_MINUTES;
-        minutes = Math.min(minutes, MAX_LINK_EXPIRY_MINUTES);
+        int minutes = (expiryMinutes != null) ? expiryMinutes : DEFAULT_LINK_EXPIRY_MINUTES;
 
         FileShare share = new FileShare();
         share.setFile(file);
@@ -106,6 +120,7 @@ public class FileShareService {
         return ShareResponse.from(saved);
     }
 
+    @Transactional(readOnly = true)
     public List<ShareResponse> listSharedWithMe(Long userId) {
         LocalDateTime now = LocalDateTime.now();
         return fileShareRepository.findBySharedWithIdAndRevokedFalse(userId).stream()
@@ -116,6 +131,7 @@ public class FileShareService {
     }
 
     /** Owner-only: lists everyone/every link a specific file has been shared with, for management. */
+    @Transactional(readOnly = true)
     public List<ShareResponse> listSharesForFile(Long fileId, Long ownerId) {
         getOwnedActiveFile(fileId, ownerId); // just for the ownership check
         return fileShareRepository.findByFileIdAndRevokedFalse(fileId).stream()
@@ -123,6 +139,7 @@ public class FileShareService {
                 .collect(Collectors.toList());
     }
 
+    @Transactional
     public void revokeShare(Long shareId, Long ownerId) {
         FileShare share = fileShareRepository.findById(shareId)
                 .orElseThrow(() -> new ResourceNotFoundException("Share not found"));
@@ -151,6 +168,7 @@ public class FileShareService {
      * while the share link itself keeps working until it expires or the
      * owner revokes it.
      */
+    @Transactional
     public Map<String, Object> resolveShareLink(String token) {
         FileShare share = fileShareRepository.findByShareTokenAndRevokedFalse(token)
                 .orElseThrow(() -> new ShareLinkExpiredException("This link is invalid or has been revoked."));

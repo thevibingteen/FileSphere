@@ -115,4 +115,16 @@ class FileUtilsTest {
         assertEquals(64, t1.length());
         assertNotEquals(t1, t2);
     }
+
+    @Test
+    void normalizeContentType_trimsHandlesBlankAndTruncatesAt150() {
+        org.junit.jupiter.api.Assertions.assertNull(FileUtils.normalizeContentType(null));
+        org.junit.jupiter.api.Assertions.assertNull(FileUtils.normalizeContentType("   "));
+        assertEquals("application/pdf", FileUtils.normalizeContentType("  application/pdf  "));
+
+        String oversized = "a".repeat(200);
+        String normalized = FileUtils.normalizeContentType(oversized);
+        assertEquals(150, normalized.length());
+        assertEquals("a".repeat(150), normalized);
+    }
 }

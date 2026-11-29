@@ -9,6 +9,7 @@ import com.filesphere.repository.UserRepository;
 import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class UserService {
@@ -25,12 +26,14 @@ public class UserService {
         this.activityLogService = activityLogService;
     }
 
+    @Transactional(readOnly = true)
     public UserResponse getProfile(Long userId) {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
         return UserResponse.from(user);
     }
 
+    @Transactional
     public UserResponse updateName(Long userId, String newName) {
         if (newName == null || newName.trim().isBlank()) {
             throw new InvalidRequestException("Name cannot be blank.");
@@ -43,6 +46,7 @@ public class UserService {
         return UserResponse.from(saved);
     }
 
+    @Transactional
     public void changePassword(Long userId, String currentPassword, String newPassword) {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new ResourceNotFoundException("User not found"));
