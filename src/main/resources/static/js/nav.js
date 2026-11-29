@@ -328,4 +328,7 @@ function renderSidebar(activePage) {
         layout.insertBefore(topbar, layout.firstChild);
         layout.appendChild(backdrop);
     }
+    if (window.FileSphereUploadManager && typeof window.FileSphereUploadManager.initDock === 'function') {
+        window.FileSphereUploadManager.initDock();
+    }
 }

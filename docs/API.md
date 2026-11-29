@@ -68,7 +68,12 @@ Supports files up to `app.upload.multipart-max-file-size-bytes` (default **5 GB*
 | `POST /api/files/{fileId}/versions/multipart/init` | owner, or EDITOR share | `{fileName,contentType,declaredSize,expectedChecksum?}` → **201** MultipartInitResponse (reserves against file owner's quota) |
 | `POST /api/files/multipart/{sessionId}/parts` | session owner | `{partNumbers:[1,2,...]}` → `{sessionId,expiresInSeconds,urls:[{partNumber,url}]}` (`S3_PRESIGNED`: direct browser-to-S3 PUT URLs; `SERVER_CHUNKED`: backend chunk URLs) |
 | `PUT /api/files/multipart/{sessionId}/parts/{partNumber}` | session owner (`SERVER_CHUNKED` / `local` mode) | raw binary chunk stream → `{partNumber,eTag,sizeBytes}` |
-| `POST /api/files/multipart/{sessionId}/complete` | session owner | `{parts:[{partNumber,eTag}],expectedChecksum?}` → **201** FileResponse (completes S3/local upload, computes/verifies SHA-256 & byte size, persists `File` + `FileVersion`, releases reservation) |
+| `GET /api/files/multipart/active` | session owner | → list of active/paused resumable upload sessions reconciled against S3 `ListParts` |
+| `GET /api/files/multipart/{sessionId}` | session owner | → session status, reconciled `completedParts`, `missingPartNumbers`, and timestamps |
+| `POST /api/files/multipart/{sessionId}/resume` | session owner | reconciles completed parts from S3 `ListParts`, refreshes `48h` inactivity window, resumes same `uploadId` |
+| `POST /api/files/multipart/{sessionId}/pause` | session owner | marks session `PAUSED` without aborting S3 upload or releasing quota |
+| `POST /api/files/multipart/{sessionId}/parts/{partNumber}/confirm` | session owner | `{eTag,sizeBytes?}` → persists completed part ETag and updates `lastActivityAt` heartbeat |
+| `POST /api/files/multipart/{sessionId}/complete` | session owner | `{parts?:[{partNumber,eTag}],expectedChecksum?}` → **201** idempotent `FileResponse` (reconciles S3 parts, verifies size & SHA-256, persists `File`/`FileVersion`, releases reservation) |
 | `DELETE /api/files/multipart/{sessionId}` | session owner | → 200 message (aborts S3/local multipart upload and releases quota reservation immediately) |
 
 ```bash

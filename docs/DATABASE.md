@@ -68,11 +68,13 @@ Tracks direct browser-to-S3 or local chunked uploads before final `File` / `File
 | s3_upload_id | AWS S3 UploadId or local staging folder ID |
 | original_name, content_type | validated file name and safe MIME type |
 | declared_size | client-declared byte size reserved against quota |
+| file_last_modified (nullable) | client file timestamp used to verify exact file identity on resume |
 | expected_checksum (nullable) | optional client SHA-256 hex verified at completion |
 | part_size_bytes, total_parts | calculated chunk geometry |
-| status | `INITIATED`, `IN_PROGRESS`, `COMPLETING`, `COMPLETED`, `ABORTED`, `EXPIRED`, `FAILED` |
+| status | `INITIATED`, `IN_PROGRESS`, `PAUSED`, `COMPLETING`, `COMPLETED`, `ABORTED`, `EXPIRED`, `FAILED` |
+| completed_file_id (nullable) | persisted `File` ID returned idempotently if `/complete` is retried |
 | reserved_bytes_active | boolean flag releasing quota once completed/aborted/expired/failed |
-| created_at, expires_at, completed_at | lifecycle timestamps |
+| created_at, last_activity_at, expires_at, completed_at | sliding 48h inactivity & lifecycle timestamps |
 
 Indexes: `session_id` (unique), `(owner_id, status)`, `(quota_owner_id, status)`, `expires_at`, `s3_key` (unique).
 

@@ -1057,4 +1057,193 @@ class FileApiIntegrationTest extends AbstractIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$", hasSize(2)));
     }
+
+    @Test
+    void resumableMultipart_survivesSimulatedReloadPauseListPartsReconciliationUrlRenewalAndIdempotentComplete() throws Exception {
+        TestUser alice = registerUser("Alice");
+        TestUser bob = registerUser("Bob");
+
+        long totalSize = 40L * 1024 * 1024; // 3 parts at 16 MB partSize (16 + 16 + 8)
+        String expectedSha = FileUtils.sha256Hex(("resumable-movie-" + UUID.randomUUID()).getBytes(StandardCharsets.UTF_8));
+
+        when(s3Service.getStorageProvider()).thenReturn("s3");
+        when(s3Service.getUploadMode()).thenReturn("S3_PRESIGNED");
+        when(s3Service.isS3Mode()).thenReturn(true);
+        when(s3Service.initiateMultipartUpload(anyString(), org.mockito.ArgumentMatchers.eq("video/x-matroska")))
+                .thenReturn("aws-mp-resume-1");
+        when(s3Service.generatePresignedPartUploadUrl(anyString(), org.mockito.ArgumentMatchers.eq("aws-mp-resume-1"), org.mockito.ArgumentMatchers.anyInt(), any(Duration.class)))
+                .thenAnswer(inv -> "https://bucket.s3.amazonaws.com/url-" + inv.getArgument(2) + "-" + UUID.randomUUID());
+
+        // 1. Init with fileLastModified
+        MvcResult initRes = mvc.perform(post("/api/files/multipart/init")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "filename", "movie-resume.mkv",
+                                "contentType", "video/x-matroska",
+                                "size", totalSize,
+                                "fileLastModified", 1700000001234L))))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.totalParts").value(3))
+                .andReturn();
+        String sessionId = JsonPath.read(initRes.getResponse().getContentAsString(), "$.sessionId");
+        String uploadId = JsonPath.read(initRes.getResponse().getContentAsString(), "$.uploadId");
+        String objectKey = JsonPath.read(initRes.getResponse().getContentAsString(), "$.objectKey");
+
+        // 2. Confirm part 1 (+ idempotent duplicate confirm)
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/parts/1/confirm")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("eTag", "\"p1-etag\"", "sizeBytes", 16L * 1024 * 1024))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.completedParts", hasSize(1)))
+                .andExpect(jsonPath("$.missingPartNumbers", contains(2, 3)));
+
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/parts/1/confirm")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("eTag", "\"p1-etag\"", "sizeBytes", 16L * 1024 * 1024))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.completedParts", hasSize(1)));
+
+        // Foreign user cannot access/pause/resume/confirm Alice's session
+        mvc.perform(get("/api/files/multipart/" + sessionId).header("Authorization", bob.bearer()))
+                .andExpect(status().isNotFound());
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/pause").header("Authorization", bob.bearer()))
+                .andExpect(status().isNotFound());
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/resume").header("Authorization", bob.bearer()))
+                .andExpect(status().isNotFound());
+
+        // 3. Explicit Pause -> must NOT abort S3 upload & must still appear in active sessions
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/pause").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PAUSED"));
+        verify(s3Service, org.mockito.Mockito.never()).abortMultipartUpload(anyString(), anyString());
+
+        // 4. Simulate browser crash after part 2 reached S3 before browser confirmed part 2
+        List<S3Service.UploadedPartInfo> s3PartsAtResume = List.of(
+                new S3Service.UploadedPartInfo(1, "\"p1-etag\"", 16L * 1024 * 1024),
+                new S3Service.UploadedPartInfo(2, "\"p2-etag\"", 16L * 1024 * 1024)
+        );
+        when(s3Service.listUploadedParts(objectKey, uploadId)).thenReturn(s3PartsAtResume);
+
+        // Simulate reload / dashboard return: active list & resume reconcile S3 ListParts and keep same uploadId/objectKey
+        mvc.perform(get("/api/files/multipart/active").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)))
+                .andExpect(jsonPath("$[0].sessionId").value(sessionId))
+                .andExpect(jsonPath("$[0].fileLastModified").value(1700000001234L))
+                .andExpect(jsonPath("$[0].completedParts", hasSize(2)))
+                .andExpect(jsonPath("$[0].missingPartNumbers", contains(3)));
+
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/resume").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.uploadId").value(uploadId))
+                .andExpect(jsonPath("$.objectKey").value(objectKey))
+                .andExpect(jsonPath("$.status").value("IN_PROGRESS"))
+                .andExpect(jsonPath("$.completedParts", hasSize(2)))
+                .andExpect(jsonPath("$.missingPartNumbers", contains(3)));
+
+        // 5. Regenerate missing URL for part 3 only (replaces expired presigned URLs)
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/parts")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"partNumbers\":[3]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.urls", hasSize(1)))
+                .andExpect(jsonPath("$.urls[0].partNumber").value(3));
+
+        // Now S3 holds all 3 parts
+        when(s3Service.listUploadedParts(objectKey, uploadId)).thenReturn(List.of(
+                new S3Service.UploadedPartInfo(1, "\"p1-etag\"", 16L * 1024 * 1024),
+                new S3Service.UploadedPartInfo(2, "\"p2-etag\"", 16L * 1024 * 1024),
+                new S3Service.UploadedPartInfo(3, "\"p3-etag\"", 8L * 1024 * 1024)
+        ));
+        when(s3Service.completeMultipartUpload(
+                org.mockito.ArgumentMatchers.eq(objectKey),
+                org.mockito.ArgumentMatchers.eq(uploadId),
+                org.mockito.ArgumentMatchers.eq(totalSize),
+                org.mockito.ArgumentMatchers.anyList(),
+                any()))
+                .thenReturn(new S3Service.CompletedMultipartResult("ver-resumed", totalSize, expectedSha));
+
+        // Tampered ETag rejected against authoritative S3 ListParts!
+        String badCompleteBody = objectMapper.writeValueAsString(Map.of("parts", List.of(
+                Map.of("partNumber", 1, "eTag", "\"p1-etag\""),
+                Map.of("partNumber", 2, "eTag", "\"wrong-etag\""),
+                Map.of("partNumber", 3, "eTag", "\"p3-etag\""))));
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/complete")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(badCompleteBody))
+                .andExpect(status().isBadRequest());
+
+        // Authoritative server-driven completion + idempotent second call
+        MvcResult comp1 = mvc.perform(post("/api/files/multipart/" + sessionId + "/complete")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.originalName").value("movie-resume.mkv"))
+                .andExpect(jsonPath("$.checksum").value(expectedSha))
+                .andReturn();
+        long completedFileId = ((Number) JsonPath.read(comp1.getResponse().getContentAsString(), "$.id")).longValue();
+
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/complete")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.id").value(completedFileId))
+                .andExpect(jsonPath("$.checksum").value(expectedSha));
+    }
+
+    @Test
+    void resumableMultipart_pausedSessionPreservesQuotaReservationUntilExplicitCancel() throws Exception {
+        TestUser alice = registerUser("Alice");
+        User userEntity = userRepository.findById(alice.id()).orElseThrow();
+        userEntity.setStorageQuotaBytes(100L * 1024 * 1024);
+        userRepository.save(userEntity);
+
+        long sixtyMb = 60L * 1024 * 1024;
+        when(s3Service.initiateMultipartUpload(anyString(), anyString())).thenReturn("up-q1", "up-q2");
+
+        MvcResult initRes = mvc.perform(post("/api/files/multipart/init")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "filename", "paused-video.mp4",
+                                "contentType", "video/mp4",
+                                "size", sixtyMb))))
+                .andExpect(status().isCreated())
+                .andReturn();
+        String sessionId = JsonPath.read(initRes.getResponse().getContentAsString(), "$.sessionId");
+
+        // Pausing must NOT free the 60 MB quota reservation
+        mvc.perform(post("/api/files/multipart/" + sessionId + "/pause").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("PAUSED"));
+
+        mvc.perform(post("/api/files/multipart/init")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "filename", "blocked-second.mp4",
+                                "contentType", "video/mp4",
+                                "size", sixtyMb))))
+                .andExpect(status().isPayloadTooLarge());
+
+        // Cancelling explicitly aborts S3 and frees the 60 MB quota
+        mvc.perform(delete("/api/files/multipart/" + sessionId).header("Authorization", alice.bearer()))
+                .andExpect(status().isOk());
+
+        mvc.perform(post("/api/files/multipart/init")
+                        .header("Authorization", alice.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "filename", "allowed-after-cancel.mp4",
+                                "contentType", "video/mp4",
+                                "size", sixtyMb))))
+                .andExpect(status().isCreated());
+    }
 }

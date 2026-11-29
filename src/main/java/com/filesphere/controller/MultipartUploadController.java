@@ -11,6 +11,7 @@ import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 
 @RestController
@@ -26,6 +27,12 @@ public class MultipartUploadController {
     @GetMapping("/upload-config")
     public ResponseEntity<UploadConfigResponse> getUploadConfig() {
         return ResponseEntity.ok(multipartUploadService.getUploadConfig());
+    }
+
+    @GetMapping("/multipart/active")
+    public ResponseEntity<List<MultipartSessionStatusResponse>> listActiveUploads(
+            @AuthenticationPrincipal CustomUserDetails principal) {
+        return ResponseEntity.ok(multipartUploadService.listActiveSessions(principal.getId()));
     }
 
     @PostMapping("/multipart/init")
@@ -45,12 +52,43 @@ public class MultipartUploadController {
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
 
+    @GetMapping("/multipart/{sessionId}")
+    public ResponseEntity<MultipartSessionStatusResponse> getUploadStatus(
+            @PathVariable String sessionId,
+            @AuthenticationPrincipal CustomUserDetails principal) {
+        return ResponseEntity.ok(multipartUploadService.getSessionStatus(sessionId, principal.getId()));
+    }
+
+    @PostMapping("/multipart/{sessionId}/resume")
+    public ResponseEntity<MultipartSessionStatusResponse> resumeUpload(
+            @PathVariable String sessionId,
+            @AuthenticationPrincipal CustomUserDetails principal) {
+        return ResponseEntity.ok(multipartUploadService.resumeUpload(sessionId, principal.getId()));
+    }
+
+    @PostMapping("/multipart/{sessionId}/pause")
+    public ResponseEntity<MultipartSessionStatusResponse> pauseUpload(
+            @PathVariable String sessionId,
+            @AuthenticationPrincipal CustomUserDetails principal) {
+        return ResponseEntity.ok(multipartUploadService.pauseUpload(sessionId, principal.getId()));
+    }
+
     @PostMapping("/multipart/{sessionId}/parts")
     public ResponseEntity<MultipartPartUrlsResponse> getPartUrls(
             @PathVariable String sessionId,
             @Valid @RequestBody MultipartPartUrlsRequest request,
             @AuthenticationPrincipal CustomUserDetails principal) {
         return ResponseEntity.ok(multipartUploadService.generatePartUrls(sessionId, principal.getId(), request));
+    }
+
+    @PostMapping("/multipart/{sessionId}/parts/{partNumber}/confirm")
+    public ResponseEntity<MultipartSessionStatusResponse> confirmUploadedPart(
+            @PathVariable String sessionId,
+            @PathVariable int partNumber,
+            @Valid @RequestBody MultipartPartConfirmRequest request,
+            @AuthenticationPrincipal CustomUserDetails principal) {
+        return ResponseEntity.ok(
+                multipartUploadService.confirmUploadedPart(sessionId, principal.getId(), partNumber, request));
     }
 
     @PutMapping("/multipart/{sessionId}/parts/{partNumber}")
@@ -66,7 +104,7 @@ public class MultipartUploadController {
     @PostMapping("/multipart/{sessionId}/complete")
     public ResponseEntity<FileResponse> completeUpload(
             @PathVariable String sessionId,
-            @Valid @RequestBody MultipartCompleteRequest request,
+            @Valid @RequestBody(required = false) MultipartCompleteRequest request,
             @AuthenticationPrincipal CustomUserDetails principal) {
         FileResponse response = multipartUploadService.completeUpload(sessionId, principal.getId(), request);
         return ResponseEntity.status(HttpStatus.CREATED).body(response);

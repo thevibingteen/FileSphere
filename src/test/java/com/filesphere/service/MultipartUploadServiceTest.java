@@ -252,6 +252,7 @@ class MultipartUploadServiceTest {
         MultipartCompleteRequest req = new MultipartCompleteRequest();
         req.setParts(List.of(partDto));
 
+        when(sessionRepository.findBySessionIdAndOwnerId("sess-fail", 1L)).thenReturn(Optional.of(session));
         when(sessionRepository.findBySessionIdAndOwnerIdForUpdate("sess-fail", 1L)).thenReturn(Optional.of(session));
         when(sessionRepository.findById(11L)).thenReturn(Optional.of(session));
 
@@ -300,5 +301,123 @@ class MultipartUploadServiceTest {
         assertFalse(expired1.isReservedBytesActive());
         verify(s3Service).abortMultipartUpload("users/1/exp1.mp4", "up-exp1");
         verify(partRepository).deleteBySessionId(101L);
+    }
+
+    @Test
+    void resumeUpload_reconcilesS3ListPartsPreservesSameUploadIdAndRefreshesExpiry() {
+        LocalDateTime now = LocalDateTime.now();
+        MultipartUploadSession session = new MultipartUploadSession();
+        session.setId(201L);
+        session.setSessionId("sess-res");
+        session.setOwner(owner);
+        session.setQuotaOwner(owner);
+        session.setS3Key("users/1/folders/root/movie.mkv");
+        session.setS3UploadId("aws-up-keep");
+        session.setOriginalName("movie.mkv");
+        session.setContentType("video/x-matroska");
+        session.setDeclaredSize(40L * 1024 * 1024);
+        session.setPartSizeBytes(16L * 1024 * 1024);
+        session.setTotalParts(3);
+        session.setStatus(MultipartUploadStatus.PAUSED);
+        session.setReservedBytesActive(true);
+        session.setLastActivityAt(now.minusHours(10));
+        session.setExpiresAt(now.plusHours(38));
+
+        MultipartUploadPart staleDbPart3 = new MultipartUploadPart();
+        staleDbPart3.setSession(session);
+        staleDbPart3.setPartNumber(3);
+        staleDbPart3.setETag("\"stale\"");
+        staleDbPart3.setSizeBytes(8L * 1024 * 1024);
+
+        MultipartUploadPart existingDbPart1 = new MultipartUploadPart();
+        existingDbPart1.setSession(session);
+        existingDbPart1.setPartNumber(1);
+        existingDbPart1.setETag("\"e1\"");
+        existingDbPart1.setSizeBytes(16L * 1024 * 1024);
+
+        when(sessionRepository.findBySessionIdAndOwnerId("sess-res", 1L)).thenReturn(Optional.of(session));
+        when(sessionRepository.findBySessionIdAndOwnerIdForUpdate("sess-res", 1L)).thenReturn(Optional.of(session));
+        when(s3Service.listUploadedParts("users/1/folders/root/movie.mkv", "aws-up-keep")).thenReturn(List.of(
+                new S3Service.UploadedPartInfo(1, "\"e1\"", 16L * 1024 * 1024),
+                new S3Service.UploadedPartInfo(2, "\"e2\"", 16L * 1024 * 1024)
+        ));
+        when(partRepository.findBySessionIdOrderByPartNumberAsc(201L)).thenReturn(List.of(existingDbPart1, staleDbPart3));
+        when(partRepository.save(any(MultipartUploadPart.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        MultipartSessionStatusResponse resumed = service.resumeUpload("sess-res", 1L);
+
+        assertEquals("aws-up-keep", resumed.getUploadId());
+        assertEquals("users/1/folders/root/movie.mkv", resumed.getObjectKey());
+        assertEquals(MultipartUploadStatus.IN_PROGRESS, resumed.getStatus());
+        assertEquals(2, resumed.getCompletedParts().size());
+        assertEquals(List.of(3), resumed.getMissingPartNumbers());
+        assertEquals(32L * 1024 * 1024, resumed.getUploadedBytes());
+        assertTrue(session.getExpiresAt().isAfter(now.plusHours(47)));
+        verify(partRepository).delete(staleDbPart3);
+    }
+
+    @Test
+    void pauseAndConfirmAndOwnershipAndIdempotentCompletionWorkProperly() {
+        MultipartUploadSession session = new MultipartUploadSession();
+        session.setId(301L);
+        session.setSessionId("sess-pause");
+        session.setOwner(owner);
+        session.setQuotaOwner(owner);
+        session.setS3Key("users/1/folders/root/clip.mp4");
+        session.setS3UploadId("aws-up-p");
+        session.setOriginalName("clip.mp4");
+        session.setContentType("video/mp4");
+        session.setDeclaredSize(32L * 1024 * 1024);
+        session.setPartSizeBytes(16L * 1024 * 1024);
+        session.setTotalParts(2);
+        session.setStatus(MultipartUploadStatus.IN_PROGRESS);
+        session.setReservedBytesActive(true);
+        session.setExpiresAt(LocalDateTime.now().plusHours(10));
+
+        when(sessionRepository.findBySessionIdAndOwnerId("sess-pause", 99L)).thenReturn(Optional.empty());
+        when(sessionRepository.findBySessionIdAndOwnerIdForUpdate("sess-pause", 99L)).thenReturn(Optional.empty());
+        assertThrows(ResourceNotFoundException.class, () -> service.pauseUpload("sess-pause", 99L));
+        assertThrows(ResourceNotFoundException.class, () -> service.getSessionStatus("sess-pause", 99L));
+
+        when(sessionRepository.findBySessionIdAndOwnerIdForUpdate("sess-pause", 1L)).thenReturn(Optional.of(session));
+        MultipartSessionStatusResponse paused = service.pauseUpload("sess-pause", 1L);
+        assertEquals(MultipartUploadStatus.PAUSED, paused.getStatus());
+        assertTrue(session.isReservedBytesActive());
+        verify(s3Service, never()).abortMultipartUpload(anyString(), anyString());
+
+        // Confirm duplicate part upsert updates cleanly without throwing
+        MultipartUploadPart p1 = new MultipartUploadPart();
+        p1.setSession(session);
+        p1.setPartNumber(1);
+        p1.setETag("\"old\"");
+        p1.setSizeBytes(16L * 1024 * 1024);
+        when(partRepository.findBySessionIdAndPartNumber(301L, 1)).thenReturn(Optional.of(p1));
+        when(partRepository.findBySessionIdOrderByPartNumberAsc(301L)).thenReturn(List.of(p1));
+
+        MultipartPartConfirmRequest confirmReq = new MultipartPartConfirmRequest();
+        confirmReq.setETag("\"new-etag\"");
+        confirmReq.setSizeBytes(16L * 1024 * 1024);
+        MultipartSessionStatusResponse afterConfirm = service.confirmUploadedPart("sess-pause", 1L, 1, confirmReq);
+        assertEquals("\"new-etag\"", afterConfirm.getCompletedParts().get(0).eTag());
+
+        // Scheduler must never expire COMPLETED or active/unexpired sessions
+        session.setStatus(MultipartUploadStatus.COMPLETED);
+        session.setCompletedFileId(77L);
+        session.setReservedBytesActive(false);
+
+        File completedEntity = new File();
+        completedEntity.setId(77L);
+        completedEntity.setOriginalName("clip.mp4");
+        completedEntity.setContentType("video/mp4");
+        completedEntity.setSize(32L * 1024 * 1024);
+        completedEntity.setCurrentVersion(1);
+
+        when(sessionRepository.findBySessionIdAndOwnerId("sess-pause", 1L)).thenReturn(Optional.of(session));
+        when(sessionRepository.findById(301L)).thenReturn(Optional.of(session));
+        when(fileRepository.findById(77L)).thenReturn(Optional.of(completedEntity));
+
+        FileResponse idempotent = service.completeUpload("sess-pause", 1L, new MultipartCompleteRequest());
+        assertEquals(77L, idempotent.getId());
+        verify(s3Service, never()).completeMultipartUpload(anyString(), anyString(), anyLong(), anyList(), any());
     }
 }

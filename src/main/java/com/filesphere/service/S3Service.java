@@ -1,6 +1,7 @@
 package com.filesphere.service;
 
 import com.filesphere.exception.InvalidRequestException;
+import com.filesphere.exception.ResourceNotFoundException;
 import com.filesphere.exception.StorageException;
 import com.filesphere.util.FileUtils;
 import jakarta.annotation.PostConstruct;
@@ -54,6 +55,9 @@ public class S3Service {
     }
 
     public record CompletedMultipartResult(String versionId, long sizeBytes, String checksum) {
+    }
+
+    public record UploadedPartInfo(int partNumber, String eTag, long sizeBytes) {
     }
 
     private static final Logger log = LoggerFactory.getLogger(S3Service.class);
@@ -324,13 +328,92 @@ public class S3Service {
                     log.debug("S3 multipart upload {} for key {} already absent during abort", uploadId, key);
                     return;
                 }
-                throw new StorageException("Could not abort AWS S3 multipart upload.", e);
+                throw translateS3Exception("abort multipart upload", e);
             } catch (SdkException e) {
                 throw translateS3Exception("abort multipart upload", e);
             }
             return;
         }
         deleteLocalMultipartDir(uploadId);
+    }
+
+    public List<UploadedPartInfo> listUploadedParts(String key, String uploadId) {
+        if (uploadId == null || uploadId.isBlank()) {
+            return List.of();
+        }
+        if (isS3Mode()) {
+            List<UploadedPartInfo> collected = new ArrayList<>();
+            Integer nextMarker = null;
+            try {
+                while (true) {
+                    ListPartsRequest.Builder req = ListPartsRequest.builder()
+                            .bucket(bucketName)
+                            .key(key)
+                            .uploadId(uploadId);
+                    if (nextMarker != null) {
+                        req.partNumberMarker(nextMarker);
+                    }
+                    ListPartsResponse resp = s3Client.listParts(req.build());
+                    if (resp.parts() != null) {
+                        for (Part p : resp.parts()) {
+                            String rawEtag = sanitizeEtag(p.eTag());
+                            String normalizedEtag = rawEtag.isEmpty() ? "" : "\"" + rawEtag + "\"";
+                            collected.add(new UploadedPartInfo(
+                                    p.partNumber(),
+                                    normalizedEtag,
+                                    p.size() != null ? p.size() : 0L));
+                        }
+                    }
+                    if (!Boolean.TRUE.equals(resp.isTruncated()) || resp.nextPartNumberMarker() == null) {
+                        break;
+                    }
+                    nextMarker = resp.nextPartNumberMarker();
+                }
+                collected.sort(Comparator.comparingInt(UploadedPartInfo::partNumber));
+                return collected;
+            } catch (S3Exception e) {
+                if (e.statusCode() == 404 || "NoSuchUpload".equalsIgnoreCase(
+                        e.awsErrorDetails() != null ? e.awsErrorDetails().errorCode() : "")) {
+                    throw new ResourceNotFoundException("Multipart upload session no longer exists in AWS S3.");
+                }
+                throw translateS3Exception("list multipart upload parts", e);
+            } catch (SdkException e) {
+                throw translateS3Exception("list multipart upload parts", e);
+            }
+        }
+
+        Path dir = resolveLocalMultipartDir(uploadId);
+        if (!Files.exists(dir)) {
+            throw new ResourceNotFoundException("Local multipart upload staging workspace not found.");
+        }
+        List<UploadedPartInfo> localParts = new ArrayList<>();
+        try (var stream = Files.list(dir)) {
+            List<Path> partFiles = stream.filter(Files::isRegularFile).toList();
+            for (Path partFile : partFiles) {
+                String name = partFile.getFileName().toString();
+                if (!name.startsWith("part-")) {
+                    continue;
+                }
+                int partNum = Integer.parseInt(name.substring("part-".length()));
+                long size = Files.size(partFile);
+                if (size <= 0) {
+                    continue;
+                }
+                MessageDigest md5 = MessageDigest.getInstance("MD5");
+                byte[] buf = new byte[STREAM_BUFFER_SIZE];
+                try (InputStream in = Files.newInputStream(partFile)) {
+                    int read;
+                    while ((read = in.read(buf)) != -1) {
+                        md5.update(buf, 0, read);
+                    }
+                }
+                localParts.add(new UploadedPartInfo(partNum, "\"" + hexLower(md5.digest()) + "\"", size));
+            }
+            localParts.sort(Comparator.comparingInt(UploadedPartInfo::partNumber));
+            return localParts;
+        } catch (IOException | NoSuchAlgorithmException e) {
+            throw new StorageException("Could not inspect local multipart staging parts.", e);
+        }
     }
 
     // ---------------- AWS S3 Helpers ----------------

@@ -17,11 +17,12 @@ let uploadConfig = {
 };
 let uploadConfigPromise = null;
 let isUploadRunning = false;
-let activeUploadCanceller = null;
+let currentPageUploadSessionId = null;
 
 let currentFolderId = null;
 let folderPath = [{ id: null, name: 'My Drive' }];
 let selectedUploadFile = null;
+let selectedUploadHandle = null;
 let viewMode = localStorage.getItem('filesphere_view_mode') || 'list';
 
 const fileInput = document.getElementById('file-input');
@@ -46,6 +47,7 @@ const progressBar = document.getElementById('upload-progress-bar');
 const progressLabel = document.getElementById('upload-progress-label');
 const progressPct = document.getElementById('upload-progress-pct');
 const progressSpeed = document.getElementById('upload-progress-speed');
+const pauseUploadBtn = document.getElementById('pause-upload-btn');
 const cancelUploadBtn = document.getElementById('cancel-upload-btn');
 const uploadFormatsLabel = document.getElementById('upload-formats-label');
 const viewListBtn = document.getElementById('view-list-btn');
@@ -155,18 +157,22 @@ function validateFileBeforeUpload(file) {
     return null;
 }
 
-function updateSelectedFile(file) {
+function updateSelectedFile(file, fileHandle = null) {
     if (isUploadRunning) return;
     selectedUploadFile = file || null;
+    selectedUploadHandle = file ? (fileHandle || null) : null;
     if (!selectedFileBar) return;
 
     if (!file) {
         selectedFileBar.classList.add('hidden');
         selectedFileNameEl.textContent = '';
         selectedFileSizeEl.textContent = '';
-        if (progressWrap) progressWrap.classList.add('hidden');
-        if (progressSpeed) progressSpeed.textContent = '';
-        if (cancelUploadBtn) cancelUploadBtn.classList.add('hidden');
+        if (!currentPageUploadSessionId) {
+            if (progressWrap) progressWrap.classList.add('hidden');
+            if (progressSpeed) progressSpeed.textContent = '';
+            if (pauseUploadBtn) pauseUploadBtn.classList.add('hidden');
+            if (cancelUploadBtn) cancelUploadBtn.classList.add('hidden');
+        }
         setUploadFeedback('', '');
         return;
     }
@@ -192,11 +198,15 @@ function shouldUseMultipart(file) {
     return uploadConfig.uploadMode === 'S3_PRESIGNED' && file.size > partSize;
 }
 
-function setUploadProgressUi(visible, { pct = 0, label = '', speed = '', cancellable = false } = {}) {
+function setUploadProgressUi(visible, { pct = 0, label = '', speed = '', pausable = false, pauseLabel = 'Pause', cancellable = false } = {}) {
     if (!progressWrap) return;
     progressWrap.classList.toggle('hidden', !visible);
     if (!visible) {
         if (progressSpeed) progressSpeed.textContent = '';
+        if (pauseUploadBtn) {
+            pauseUploadBtn.classList.add('hidden');
+            pauseUploadBtn.disabled = false;
+        }
         if (cancelUploadBtn) {
             cancelUploadBtn.classList.add('hidden');
             cancelUploadBtn.disabled = false;
@@ -207,6 +217,10 @@ function setUploadProgressUi(visible, { pct = 0, label = '', speed = '', cancell
     progressPct.textContent = Math.max(0, Math.min(100, pct)) + '%';
     if (label) progressLabel.textContent = label;
     if (progressSpeed) progressSpeed.textContent = speed || '';
+    if (pauseUploadBtn) {
+        pauseUploadBtn.classList.toggle('hidden', !pausable);
+        pauseUploadBtn.textContent = pauseLabel || 'Pause';
+    }
     if (cancelUploadBtn) cancelUploadBtn.classList.toggle('hidden', !cancellable);
 }
 
@@ -270,244 +284,6 @@ function xhrUpload(url, formData, fileSize, onProgress) {
 
         xhr.send(formData);
     });
-}
-
-function uploadPartWithXhr(url, blob, isServerChunked, activeXhrs, onLoaded) {
-    return new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        activeXhrs.add(xhr);
-        xhr.open('PUT', url, true);
-        if (isServerChunked) {
-            xhr.setRequestHeader('Authorization', 'Bearer ' + getToken());
-            xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-        }
-
-        xhr.upload.onprogress = (e) => {
-            if (e.lengthComputable && onLoaded) {
-                onLoaded(e.loaded);
-            }
-        };
-
-        xhr.onload = () => {
-            activeXhrs.delete(xhr);
-            if (xhr.status >= 200 && xhr.status < 300) {
-                if (isServerChunked) {
-                    const parsed = parseJsonSafe(xhr.responseText);
-                    if (!parsed || !parsed.eTag) {
-                        reject(new Error('Server chunk upload response did not include an ETag.'));
-                        return;
-                    }
-                    resolve(parsed.eTag);
-                } else {
-                    const eTag = xhr.getResponseHeader('ETag') || xhr.getResponseHeader('etag');
-                    if (!eTag) {
-                        reject(new Error('S3 bucket CORS configuration did not expose the ETag header required for multipart completion.'));
-                        return;
-                    }
-                    resolve(eTag);
-                }
-                return;
-            }
-            const parsedErr = parseJsonSafe(xhr.responseText);
-            const err = new Error(formatHttpError(xhr.status, parsedErr, 'Part upload failed'));
-            err.httpStatus = xhr.status;
-            reject(err);
-        };
-
-        xhr.onerror = () => {
-            activeXhrs.delete(xhr);
-            reject(new Error(navigator.onLine ? 'Network error during chunk upload.' : 'Network offline during chunk upload.'));
-        };
-
-        xhr.ontimeout = () => {
-            activeXhrs.delete(xhr);
-            reject(new Error('Chunk upload timed out.'));
-        };
-
-        xhr.onabort = () => {
-            activeXhrs.delete(xhr);
-            const abortErr = new Error('Upload cancelled by user.');
-            abortErr.isAbort = true;
-            reject(abortErr);
-        };
-
-        xhr.send(blob);
-    });
-}
-
-async function uploadFileMultipart(file, { folderId = null, targetFileId = null, onProgress = null } = {}) {
-    await ensureUploadConfig();
-
-    const initEndpoint = targetFileId
-        ? '/api/files/' + targetFileId + '/versions/multipart/init'
-        : '/api/files/multipart/init';
-    const initPayload = {
-        filename: file.name,
-        contentType: inferUploadContentType(file),
-        size: file.size
-    };
-    if (!targetFileId && folderId) {
-        initPayload.folderId = folderId;
-    }
-
-    const initRes = await authFetch(initEndpoint, {
-        method: 'POST',
-        body: JSON.stringify(initPayload)
-    });
-    const initData = await initRes.json().catch(() => ({}));
-    if (!initRes.ok) {
-        throw new Error(formatHttpError(initRes.status, initData, 'Could not initialize multipart upload'));
-    }
-
-    const sessionId = initData.sessionId;
-    const partSizeBytes = initData.partSizeBytes;
-    const totalParts = initData.totalParts;
-    const isServerChunked = initData.uploadMode !== 'S3_PRESIGNED';
-
-    let cancelled = false;
-    const activeXhrs = new Set();
-    const partLoaded = new Float64Array(totalParts);
-    const completedParts = new Array(totalParts);
-    let completedCount = 0;
-    const startedAt = Date.now();
-
-    const emitProgress = (forcePhaseLabel) => {
-        if (!onProgress) return;
-        let uploadedBytes = 0;
-        for (let i = 0; i < totalParts; i++) {
-            uploadedBytes += partLoaded[i];
-        }
-        const boundedBytes = Math.min(file.size, uploadedBytes);
-        const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
-        const speedBps = boundedBytes / elapsedSec;
-        const etaSeconds = speedBps > 0 ? Math.max(0, (file.size - boundedBytes) / speedBps) : -1;
-        const pct = Math.min(99, Math.round((boundedBytes / file.size) * 100));
-        onProgress({
-            pct,
-            loaded: boundedBytes,
-            total: file.size,
-            completedParts: completedCount,
-            totalParts,
-            speedBps,
-            etaSeconds,
-            phaseLabel: forcePhaseLabel || null
-        });
-    };
-
-    activeUploadCanceller = async () => {
-        if (cancelled) return;
-        cancelled = true;
-        activeXhrs.forEach(xhr => {
-            try { xhr.abort(); } catch (_) {}
-        });
-        try {
-            await authFetch('/api/files/multipart/' + encodeURIComponent(sessionId), { method: 'DELETE' });
-        } catch (_) {}
-    };
-
-    const presignedUrlCache = new Map();
-    const presignedBatchPromises = new Map();
-
-    async function getPartTargetUrl(partNumber) {
-        if (isServerChunked) {
-            return '/api/files/multipart/' + encodeURIComponent(sessionId) + '/parts/' + partNumber;
-        }
-        if (presignedUrlCache.has(partNumber)) {
-            return presignedUrlCache.get(partNumber);
-        }
-        const batchStart = Math.floor((partNumber - 1) / MULTIPART_URL_BATCH_SIZE) * MULTIPART_URL_BATCH_SIZE + 1;
-        if (!presignedBatchPromises.has(batchStart)) {
-            const batchEnd = Math.min(totalParts, batchStart + MULTIPART_URL_BATCH_SIZE - 1);
-            const partNumbers = [];
-            for (let p = batchStart; p <= batchEnd; p++) partNumbers.push(p);
-
-            const batchPromise = (async () => {
-                const res = await authFetch('/api/files/multipart/' + encodeURIComponent(sessionId) + '/parts', {
-                    method: 'POST',
-                    body: JSON.stringify({ partNumbers })
-                });
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) {
-                    throw new Error(formatHttpError(res.status, data, 'Could not fetch part upload URLs'));
-                }
-                (data.urls || []).forEach(entry => presignedUrlCache.set(entry.partNumber, entry.url));
-            })();
-            presignedBatchPromises.set(batchStart, batchPromise);
-        }
-        await presignedBatchPromises.get(batchStart);
-        return presignedUrlCache.get(partNumber);
-    }
-
-    try {
-        let nextPartIndex = 0;
-
-        async function worker() {
-            while (!cancelled) {
-                const partIdx = nextPartIndex++;
-                if (partIdx >= totalParts) return;
-
-                const partNumber = partIdx + 1;
-                const start = partIdx * partSizeBytes;
-                const end = Math.min(file.size, start + partSizeBytes);
-                const chunk = file.slice(start, end);
-
-                let attempt = 0;
-                while (true) {
-                    if (cancelled) throw Object.assign(new Error('Upload cancelled by user.'), { isAbort: true });
-                    attempt++;
-                    try {
-                        const targetUrl = await getPartTargetUrl(partNumber);
-                        const eTag = await uploadPartWithXhr(targetUrl, chunk, isServerChunked, activeXhrs, (loaded) => {
-                            partLoaded[partIdx] = Math.min(chunk.size, loaded);
-                            emitProgress();
-                        });
-                        partLoaded[partIdx] = chunk.size;
-                        completedParts[partIdx] = { partNumber, eTag };
-                        completedCount++;
-                        emitProgress();
-                        break;
-                    } catch (err) {
-                        partLoaded[partIdx] = 0;
-                        emitProgress();
-                        const nonRetryable = err.isAbort || (err.httpStatus && err.httpStatus >= 400 && err.httpStatus < 500 && err.httpStatus !== 408 && err.httpStatus !== 429);
-                        if (cancelled || nonRetryable || attempt >= MULTIPART_PART_RETRIES) {
-                            throw err;
-                        }
-                        await new Promise(r => setTimeout(r, 500 * attempt));
-                    }
-                }
-            }
-        }
-
-        const workerCount = Math.min(MULTIPART_CONCURRENCY, totalParts);
-        await Promise.all(Array.from({ length: workerCount }, () => worker()));
-
-        if (cancelled) {
-            throw Object.assign(new Error('Upload cancelled by user.'), { isAbort: true });
-        }
-
-        activeUploadCanceller = null;
-        if (cancelUploadBtn) cancelUploadBtn.classList.add('hidden');
-        emitProgress('Finalizing and verifying file integrity...');
-
-        const completeRes = await authFetch('/api/files/multipart/' + encodeURIComponent(sessionId) + '/complete', {
-            method: 'POST',
-            body: JSON.stringify({ parts: completedParts })
-        });
-        const completeData = await completeRes.json().catch(() => ({}));
-        if (!completeRes.ok) {
-            throw new Error(formatHttpError(completeRes.status, completeData, 'Could not finalize multipart upload'));
-        }
-        return completeData;
-    } catch (err) {
-        activeUploadCanceller = null;
-        if (!cancelled) {
-            try {
-                await authFetch('/api/files/multipart/' + encodeURIComponent(sessionId), { method: 'DELETE' });
-            } catch (_) {}
-        }
-        throw err;
-    }
 }
 
 function renderBreadcrumb() {
@@ -803,30 +579,47 @@ function loadEverything() {
     loadFiles();
 }
 
+async function openFileWithPickerOrInput() {
+    if (typeof window.showOpenFilePicker === 'function') {
+        try {
+            const handles = await window.showOpenFilePicker({ multiple: false });
+            if (handles && handles[0]) {
+                const handle = handles[0];
+                const file = await handle.getFile();
+                updateSelectedFile(file, handle);
+                return;
+            }
+        } catch (err) {
+            if (err && err.name === 'AbortError') return;
+        }
+    }
+    fileInput.click();
+}
+
 // File input & drag-and-drop wiring
 fileInput.addEventListener('change', () => {
     const file = fileInput.files && fileInput.files[0];
-    updateSelectedFile(file || null);
+    updateSelectedFile(file || null, null);
 });
 
 if (browseFilesBtn) {
     browseFilesBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        fileInput.click();
+        openFileWithPickerOrInput();
     });
 }
 
 if (clearFileBtn) {
     clearFileBtn.addEventListener('click', () => {
         fileInput.value = '';
-        updateSelectedFile(null);
+        updateSelectedFile(null, null);
     });
 }
 
 if (dropZone) {
     dropZone.addEventListener('click', (e) => {
         if (e.target.closest('button')) return;
-        fileInput.click();
+        openFileWithPickerOrInput();
     });
     ['dragenter', 'dragover'].forEach(evt => {
         dropZone.addEventListener(evt, (e) => {
@@ -840,31 +633,165 @@ if (dropZone) {
             dropZone.classList.remove('dragover');
         });
     });
-    dropZone.addEventListener('drop', (e) => {
+    dropZone.addEventListener('drop', async (e) => {
+        const items = e.dataTransfer && e.dataTransfer.items;
+        if (items && items[0] && typeof items[0].getAsFileSystemHandle === 'function') {
+            try {
+                const handle = await items[0].getAsFileSystemHandle();
+                if (handle && handle.kind === 'file') {
+                    const file = await handle.getFile();
+                    updateSelectedFile(file, handle);
+                    return;
+                }
+            } catch (_) {}
+        }
         const files = e.dataTransfer && e.dataTransfer.files;
         if (files && files.length > 0) {
-            updateSelectedFile(files[0]);
+            updateSelectedFile(files[0], null);
+        }
+    });
+}
+
+if (pauseUploadBtn) {
+    pauseUploadBtn.addEventListener('click', async () => {
+        if (!currentPageUploadSessionId || !window.FileSphereUploadManager) return;
+        const mgr = window.FileSphereUploadManager;
+        const sessions = mgr.getActiveSessions();
+        const active = sessions.find(s => s.sessionId === currentPageUploadSessionId);
+        if (!active) return;
+        if (mgr.isRunningLocally(currentPageUploadSessionId)) {
+            await mgr.pauseUpload(currentPageUploadSessionId);
+        } else {
+            await mgr.resumeUpload(currentPageUploadSessionId, { allowPrompt: true }).catch(() => {});
         }
     });
 }
 
 if (cancelUploadBtn) {
     cancelUploadBtn.addEventListener('click', async () => {
-        if (!activeUploadCanceller) return;
-        cancelUploadBtn.disabled = true;
-        cancelUploadBtn.textContent = 'Cancelling...';
-        await activeUploadCanceller();
-        cancelUploadBtn.textContent = 'Cancel upload';
+        if (!currentPageUploadSessionId || !window.FileSphereUploadManager) return;
+        await window.FileSphereUploadManager.cancelUpload(currentPageUploadSessionId, false);
     });
 }
 
-async function performUpload(file, targetFileId = null) {
+function renderManagerSessionInUploadBox(sessionRecord) {
+    if (!sessionRecord || !window.FileSphereUploadManager) return;
+    currentPageUploadSessionId = sessionRecord.sessionId;
+    const total = Math.max(1, Number(sessionRecord.declaredSize) || 1);
+    const uploaded = Math.min(total, Math.max(0, Number(sessionRecord.uploadedBytes) || 0));
+    const pct = sessionRecord.status === 'COMPLETING' ? 99 : Math.min(99, Math.round((uploaded / total) * 100));
+    const completedParts = sessionRecord.completedParts
+        ? Object.keys(sessionRecord.completedParts).length
+        : (sessionRecord.completedCount || 0);
+    const prog = window.FileSphereUploadManager.getSessionProgress(sessionRecord.sessionId) || {};
+    const running = window.FileSphereUploadManager.isRunningLocally(sessionRecord.sessionId);
+
+    const partInfo = ' • Part ' + completedParts + '/' + sessionRecord.totalParts;
+    const label = sessionRecord.phaseLabel || (fsFormatSize(uploaded) + ' / ' + fsFormatSize(total) + partInfo);
+    let speedText = '';
+    if (sessionRecord.phaseLabel) {
+        speedText = 'Please wait...';
+    } else if (running || (prog.speedBps && prog.speedBps > 0 && sessionRecord.status === 'IN_PROGRESS')) {
+        const eta = formatEta(prog.etaSeconds);
+        speedText = formatRate(prog.speedBps) + (eta ? ' • ' + eta : '');
+    } else if (sessionRecord.permissionRequired) {
+        speedText = 'Click Resume to grant file access';
+    } else if (sessionRecord.needsFileSelection) {
+        speedText = 'Click Resume to select original file "' + sessionRecord.filename + '"';
+    } else if (sessionRecord.status === 'PAUSED') {
+        speedText = 'Paused — parts preserved';
+    }
+
+    setUploadProgressUi(true, {
+        pct,
+        label,
+        speed: speedText,
+        pausable: sessionRecord.status !== 'COMPLETING',
+        pauseLabel: running ? 'Pause' : 'Resume',
+        cancellable: sessionRecord.status !== 'COMPLETING'
+    });
+}
+
+if (window.FileSphereUploadManager) {
+    window.FileSphereUploadManager.subscribe((eventType, sessionId, data, sessionRecord) => {
+        if (eventType === 'started' || eventType === 'progress' || eventType === 'paused') {
+            if (sessionRecord && (eventType === 'started' || !currentPageUploadSessionId || currentPageUploadSessionId === sessionId)) {
+                renderManagerSessionInUploadBox(sessionRecord);
+            }
+        } else if (eventType === 'synced') {
+            const list = window.FileSphereUploadManager.getActiveSessions();
+            if (list.length > 0 && (!currentPageUploadSessionId || list.some(s => s.sessionId === currentPageUploadSessionId))) {
+                const target = list.find(s => s.sessionId === currentPageUploadSessionId) || list[0];
+                renderManagerSessionInUploadBox(target);
+            } else if (list.length === 0 && currentPageUploadSessionId) {
+                currentPageUploadSessionId = null;
+                setUploadProgressUi(false);
+            }
+        } else if (eventType === 'completed') {
+            if (currentPageUploadSessionId === sessionId) {
+                currentPageUploadSessionId = null;
+            }
+            if (data && data.originalName) {
+                setUploadProgressUi(true, {
+                    pct: 100,
+                    label: 'Completed "' + data.originalName + '" (' + fsFormatSize(data.size) + ')',
+                    speed: 'Verified',
+                    pausable: false,
+                    cancellable: false
+                });
+                setUploadFeedback('Uploaded "' + data.originalName + '" (' + fsFormatSize(data.size) + ').', 'success');
+            } else {
+                setUploadProgressUi(false);
+            }
+            loadFiles();
+        } else if (eventType === 'cancelled') {
+            if (currentPageUploadSessionId === sessionId) {
+                currentPageUploadSessionId = null;
+                setUploadProgressUi(false);
+                setUploadFeedback('Upload cancelled by user.', 'info');
+            }
+        } else if (eventType === 'error' && sessionRecord && currentPageUploadSessionId === sessionId) {
+            renderManagerSessionInUploadBox(sessionRecord);
+            if (sessionRecord.errorMessage) {
+                setUploadFeedback(sessionRecord.errorMessage, 'error');
+            }
+        }
+    });
+}
+
+async function performUpload(file, targetFileId = null, fileHandle = null) {
     await ensureUploadConfig();
     const validationError = validateFileBeforeUpload(file);
     if (validationError) {
         setUploadFeedback(validationError, 'error');
         if (targetFileId) showToast(validationError, 'error');
         return null;
+    }
+
+    const useMultipart = shouldUseMultipart(file);
+    if (useMultipart && window.FileSphereUploadManager) {
+        setUploadFeedback(
+            (targetFileId ? 'Starting multipart version upload "' : 'Starting multipart upload "') + file.name + '" (' + fsFormatSize(file.size) + ')...',
+            'info'
+        );
+        const handleToUse = targetFileId ? null : (fileHandle || selectedUploadHandle);
+        if (!targetFileId) {
+            fileInput.value = '';
+            selectedUploadFile = null;
+            selectedUploadHandle = null;
+            if (selectedFileBar) selectedFileBar.classList.add('hidden');
+        }
+        try {
+            return await window.FileSphereUploadManager.startMultipartUpload(file, {
+                fileHandle: handleToUse,
+                folderId: currentFolderId,
+                targetFileId
+            });
+        } catch (err) {
+            const msg = err && err.message ? err.message : 'Upload interrupted.';
+            setUploadFeedback(msg, 'error');
+            return null;
+        }
     }
 
     isUploadRunning = true;
@@ -874,12 +801,12 @@ async function performUpload(file, targetFileId = null) {
     const origBtnText = uploadBtn.textContent;
     uploadBtn.textContent = 'Uploading...';
 
-    const useMultipart = shouldUseMultipart(file);
     setUploadProgressUi(true, {
         pct: 0,
-        label: (useMultipart ? 'Initializing multipart upload for ' : 'Uploading ') + file.name + '...',
-        speed: useMultipart ? 'Preparing chunks...' : 'Connecting...',
-        cancellable: useMultipart
+        label: 'Uploading ' + file.name + '...',
+        speed: 'Connecting...',
+        pausable: false,
+        cancellable: false
     });
     setUploadFeedback(
         (targetFileId ? 'Uploading new version "' : 'Uploading "') + file.name + '" (' + fsFormatSize(file.size) + ')...',
@@ -887,46 +814,26 @@ async function performUpload(file, targetFileId = null) {
     );
 
     try {
-        let data;
-        if (useMultipart) {
-            data = await uploadFileMultipart(file, {
-                folderId: currentFolderId,
-                targetFileId,
-                onProgress: (info) => {
-                    const partInfo = ' • Part ' + info.completedParts + '/' + info.totalParts;
-                    const label = info.phaseLabel || (fsFormatSize(info.loaded) + ' / ' + fsFormatSize(info.total) + partInfo);
-                    const eta = formatEta(info.etaSeconds);
-                    const speedText = info.phaseLabel
-                        ? 'Please wait...'
-                        : (formatRate(info.speedBps) + (eta ? ' • ' + eta : ''));
-                    setUploadProgressUi(true, {
-                        pct: info.pct,
-                        label,
-                        speed: speedText,
-                        cancellable: !info.phaseLabel
-                    });
-                }
+        const formData = new FormData();
+        formData.append('file', file);
+        if (!targetFileId && currentFolderId) formData.append('folderId', currentFolderId);
+        const endpoint = targetFileId ? ('/api/files/' + targetFileId + '/versions') : '/api/files/upload';
+        const data = await xhrUpload(endpoint, formData, file.size, (pct, loaded, total, speedBps, etaSeconds) => {
+            const eta = formatEta(etaSeconds);
+            setUploadProgressUi(true, {
+                pct,
+                label: fsFormatSize(loaded) + ' / ' + fsFormatSize(total),
+                speed: formatRate(speedBps) + (eta ? ' • ' + eta : ''),
+                pausable: false,
+                cancellable: false
             });
-        } else {
-            const formData = new FormData();
-            formData.append('file', file);
-            if (!targetFileId && currentFolderId) formData.append('folderId', currentFolderId);
-            const endpoint = targetFileId ? ('/api/files/' + targetFileId + '/versions') : '/api/files/upload';
-            data = await xhrUpload(endpoint, formData, file.size, (pct, loaded, total, speedBps, etaSeconds) => {
-                const eta = formatEta(etaSeconds);
-                setUploadProgressUi(true, {
-                    pct,
-                    label: fsFormatSize(loaded) + ' / ' + fsFormatSize(total),
-                    speed: formatRate(speedBps) + (eta ? ' • ' + eta : ''),
-                    cancellable: false
-                });
-            });
-        }
+        });
 
         setUploadProgressUi(true, {
             pct: 100,
             label: 'Completed "' + data.originalName + '" (' + fsFormatSize(data.size) + ')',
             speed: 'Verified',
+            pausable: false,
             cancellable: false
         });
         if (targetFileId) {
@@ -937,6 +844,7 @@ async function performUpload(file, targetFileId = null) {
             showToast('Uploaded ' + data.originalName, 'success');
             fileInput.value = '';
             selectedUploadFile = null;
+            selectedUploadHandle = null;
             if (selectedFileBar) selectedFileBar.classList.add('hidden');
         }
         loadFiles();
@@ -944,12 +852,11 @@ async function performUpload(file, targetFileId = null) {
     } catch (err) {
         setUploadProgressUi(false);
         const msg = err && err.message ? err.message : 'Upload failed.';
-        setUploadFeedback(msg, err && err.isAbort ? 'info' : 'error');
-        showToast(msg, err && err.isAbort ? 'info' : 'error');
+        setUploadFeedback(msg, 'error');
+        showToast(msg, 'error');
         return null;
     } finally {
         isUploadRunning = false;
-        activeUploadCanceller = null;
         uploadBtn.disabled = false;
         if (clearFileBtn) clearFileBtn.disabled = false;
         if (browseFilesBtn) browseFilesBtn.disabled = false;

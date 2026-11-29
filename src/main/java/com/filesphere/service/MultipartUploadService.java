@@ -46,8 +46,8 @@ public class MultipartUploadService {
     @Value("${aws.s3.presigned-url-expiry-minutes:15}")
     private long presignedExpiryMinutes = 15L;
 
-    @Value("${aws.s3.multipart-session-expiry-hours:24}")
-    private long sessionExpiryHours = 24L;
+    @Value("${aws.s3.multipart-session-expiry-hours:48}")
+    private long sessionExpiryHours = 48L;
 
     @Autowired
     public MultipartUploadService(MultipartUploadSessionRepository sessionRepository,
@@ -151,6 +151,7 @@ public class MultipartUploadService {
         String s3UploadId = s3Service.initiateMultipartUpload(s3Key, safeContentType);
 
         try {
+            LocalDateTime now = LocalDateTime.now();
             MultipartUploadSession session = new MultipartUploadSession();
             session.setSessionId(UUID.randomUUID().toString());
             session.setOwner(sessionOwner);
@@ -162,12 +163,14 @@ public class MultipartUploadService {
             session.setOriginalName(cleanName);
             session.setContentType(safeContentType);
             session.setDeclaredSize(declaredSize);
+            session.setFileLastModified(request.getFileLastModified());
             session.setExpectedChecksum(expectedChecksum);
             session.setPartSizeBytes(partSizeBytes);
             session.setTotalParts(totalParts);
             session.setStatus(MultipartUploadStatus.INITIATED);
             session.setReservedBytesActive(true);
-            session.setExpiresAt(LocalDateTime.now().plusHours(Math.max(1L, sessionExpiryHours)));
+            session.setLastActivityAt(now);
+            session.setExpiresAt(now.plusHours(Math.max(1L, sessionExpiryHours)));
 
             MultipartUploadSession saved = sessionRepository.saveAndFlush(session);
             return new MultipartInitResponse(
@@ -185,12 +188,190 @@ public class MultipartUploadService {
         }
     }
 
+    public List<MultipartSessionStatusResponse> listActiveSessions(Long ownerId) {
+        record ActiveSnapshot(String sessionId, String s3Key, String s3UploadId, MultipartUploadStatus status) {
+        }
+        List<ActiveSnapshot> snapshots = txTemplate.execute(tx ->
+                sessionRepository.findActiveSessionsByOwner(ownerId, LocalDateTime.now()).stream()
+                        .map(s -> new ActiveSnapshot(s.getSessionId(), s.getS3Key(), s.getS3UploadId(), s.getStatus()))
+                        .toList());
+        if (snapshots == null || snapshots.isEmpty()) {
+            return List.of();
+        }
+
+        List<MultipartSessionStatusResponse> results = new ArrayList<>();
+        for (ActiveSnapshot snap : snapshots) {
+            StorageSyncResult sync = fetchStoragePartsForReconciliation(snap.s3Key(), snap.s3UploadId());
+            MultipartSessionStatusResponse response = txTemplate.execute(tx -> {
+                MultipartUploadSession session = sessionRepository.findBySessionIdAndOwnerIdForUpdate(snap.sessionId(), ownerId)
+                        .or(() -> sessionRepository.findBySessionIdAndOwnerId(snap.sessionId(), ownerId))
+                        .orElse(null);
+                if (session == null) {
+                    return null;
+                }
+                if (sync.uploadGone()) {
+                    markSessionStorageGone(session);
+                    return null;
+                }
+                if (!session.getExpiresAt().isAfter(LocalDateTime.now())
+                        && session.getStatus() != MultipartUploadStatus.COMPLETING
+                        && session.getStatus() != MultipartUploadStatus.COMPLETED) {
+                    expireSessionEntity(session);
+                    return null;
+                }
+                List<MultipartUploadPart> parts = reconcilePartEntities(session, sync.parts());
+                return buildStatusResponse(session, parts);
+            });
+            if (response != null) {
+                results.add(response);
+            }
+        }
+        return results;
+    }
+
+    public MultipartSessionStatusResponse getSessionStatus(String sessionId, Long actorId) {
+        SessionLocator locator = readSessionLocator(sessionId, actorId);
+        if (!locator.needsStorageReconciliation()) {
+            return txTemplate.execute(tx -> {
+                MultipartUploadSession session = lockOwnedSession(sessionId, actorId);
+                List<MultipartUploadPart> parts = partRepository.findBySessionIdOrderByPartNumberAsc(session.getId());
+                return buildStatusResponse(session, parts);
+            });
+        }
+
+        StorageSyncResult sync = fetchStoragePartsForReconciliation(locator.s3Key(), locator.s3UploadId());
+        return txTemplate.execute(tx -> {
+            MultipartUploadSession session = lockOwnedSession(sessionId, actorId);
+            if (session.getStatus() == MultipartUploadStatus.COMPLETED
+                    || session.getStatus() == MultipartUploadStatus.ABORTED
+                    || session.getStatus() == MultipartUploadStatus.FAILED
+                    || session.getStatus() == MultipartUploadStatus.EXPIRED) {
+                return buildStatusResponse(session, partRepository.findBySessionIdOrderByPartNumberAsc(session.getId()));
+            }
+            if (sync.uploadGone()) {
+                markSessionStorageGone(session);
+                return buildStatusResponse(session, List.of());
+            }
+            if (!session.getExpiresAt().isAfter(LocalDateTime.now())
+                    && session.getStatus() != MultipartUploadStatus.COMPLETING) {
+                expireSessionEntity(session);
+                return buildStatusResponse(session, List.of());
+            }
+            List<MultipartUploadPart> parts = reconcilePartEntities(session, sync.parts());
+            return buildStatusResponse(session, parts);
+        });
+    }
+
+    public MultipartSessionStatusResponse resumeUpload(String sessionId, Long actorId) {
+        SessionLocator locator = readSessionLocator(sessionId, actorId);
+        if (locator.status() == MultipartUploadStatus.COMPLETED) {
+            return getSessionStatus(sessionId, actorId);
+        }
+        if (locator.status() == MultipartUploadStatus.ABORTED) {
+            throw new InvalidRequestException("Upload session was aborted.");
+        }
+        if (locator.status() == MultipartUploadStatus.FAILED) {
+            throw new InvalidRequestException("Upload session has failed and cannot be resumed.");
+        }
+        if (locator.status() == MultipartUploadStatus.EXPIRED) {
+            throw new InvalidRequestException("Upload session has expired.");
+        }
+
+        StorageSyncResult sync = fetchStoragePartsForReconciliation(locator.s3Key(), locator.s3UploadId());
+        record ResumeOutcome(MultipartSessionStatusResponse response, String errorMessage) {
+        }
+        ResumeOutcome outcome = txTemplate.execute(tx -> {
+            MultipartUploadSession session = lockOwnedSession(sessionId, actorId);
+            if (session.getStatus() == MultipartUploadStatus.COMPLETED) {
+                return new ResumeOutcome(buildStatusResponse(session, List.of()), null);
+            }
+            if (sync.uploadGone()) {
+                markSessionStorageGone(session);
+                return new ResumeOutcome(null, "Multipart upload session no longer exists in storage.");
+            }
+            String expiredReason = checkActiveOrMarkExpired(session, true);
+            if (expiredReason != null) {
+                return new ResumeOutcome(null, expiredReason);
+            }
+
+            List<MultipartUploadPart> reconciled = reconcilePartEntities(session, sync.parts());
+            if (session.getStatus() == MultipartUploadStatus.PAUSED
+                    || session.getStatus() == MultipartUploadStatus.INITIATED) {
+                session.setStatus(MultipartUploadStatus.IN_PROGRESS);
+            }
+            touchSessionActivity(session);
+            sessionRepository.save(session);
+            return new ResumeOutcome(buildStatusResponse(session, reconciled), null);
+        });
+
+        if (outcome != null && outcome.errorMessage() != null) {
+            throw new InvalidRequestException(outcome.errorMessage());
+        }
+        return outcome != null ? outcome.response() : null;
+    }
+
+    @Transactional
+    public MultipartSessionStatusResponse pauseUpload(String sessionId, Long actorId) {
+        MultipartUploadSession session = lockOwnedSession(sessionId, actorId);
+        String expiredReason = checkActiveOrMarkExpired(session, true);
+        if (expiredReason != null) {
+            throw new InvalidRequestException(expiredReason);
+        }
+        if (session.getStatus() == MultipartUploadStatus.COMPLETING) {
+            throw new InvalidRequestException("Upload is currently finalizing and cannot be paused.");
+        }
+        session.setStatus(MultipartUploadStatus.PAUSED);
+        touchSessionActivity(session);
+        sessionRepository.save(session);
+        List<MultipartUploadPart> parts = partRepository.findBySessionIdOrderByPartNumberAsc(session.getId());
+        return buildStatusResponse(session, parts);
+    }
+
+    @Transactional
+    public MultipartSessionStatusResponse confirmUploadedPart(String sessionId,
+                                                              Long actorId,
+                                                              int partNumber,
+                                                              MultipartPartConfirmRequest request) {
+        MultipartUploadSession session = lockOwnedSession(sessionId, actorId);
+        String expiredReason = checkActiveOrMarkExpired(session, true);
+        if (expiredReason != null) {
+            throw new InvalidRequestException(expiredReason);
+        }
+        if (partNumber < 1 || partNumber > session.getTotalParts()) {
+            throw new InvalidRequestException(
+                    "Part number " + partNumber + " is out of range (1.." + session.getTotalParts() + ").");
+        }
+
+        long expectedPartSize = computeExpectedPartSize(session, partNumber);
+        long partSize = request.getSizeBytes() != null ? request.getSizeBytes() : expectedPartSize;
+        if (partSize <= 0 || partSize > session.getPartSizeBytes()) {
+            throw new InvalidRequestException("Part " + partNumber + " size is outside valid bounds.");
+        }
+
+        MultipartUploadPart part = partRepository.findBySessionIdAndPartNumber(session.getId(), partNumber)
+                .orElseGet(MultipartUploadPart::new);
+        part.setSession(session);
+        part.setPartNumber(partNumber);
+        part.setETag(request.getETag().trim());
+        part.setSizeBytes(partSize);
+        partRepository.saveAndFlush(part);
+
+        if (session.getStatus() == MultipartUploadStatus.INITIATED) {
+            session.setStatus(MultipartUploadStatus.IN_PROGRESS);
+        }
+        touchSessionActivity(session);
+        sessionRepository.save(session);
+
+        List<MultipartUploadPart> parts = partRepository.findBySessionIdOrderByPartNumberAsc(session.getId());
+        return buildStatusResponse(session, parts);
+    }
+
     public MultipartPartUrlsResponse generatePartUrls(String sessionId, Long actorId, MultipartPartUrlsRequest request) {
         record PrepResult(MultipartPartUrlsResponse response, String expiredMsg) {
         }
         PrepResult res = txTemplate.execute(tx -> {
             MultipartUploadSession session = lockOwnedSession(sessionId, actorId);
-            String expiredReason = checkActiveOrMarkExpired(session);
+            String expiredReason = checkActiveOrMarkExpired(session, true);
             if (expiredReason != null) {
                 return new PrepResult(null, expiredReason);
             }
@@ -208,10 +389,12 @@ public class MultipartUploadService {
                 urls.add(new MultipartPartUrlsResponse.PartUrl(partNumber, url));
             }
 
-            if (session.getStatus() == MultipartUploadStatus.INITIATED) {
+            if (session.getStatus() == MultipartUploadStatus.INITIATED
+                    || session.getStatus() == MultipartUploadStatus.PAUSED) {
                 session.setStatus(MultipartUploadStatus.IN_PROGRESS);
-                sessionRepository.save(session);
             }
+            touchSessionActivity(session);
+            sessionRepository.save(session);
             return new PrepResult(new MultipartPartUrlsResponse(session.getSessionId(), expiry.getSeconds(), urls), null);
         });
 
@@ -226,7 +409,7 @@ public class MultipartUploadService {
         }
         SessionMeta meta = txTemplate.execute(tx -> {
             MultipartUploadSession session = lockOwnedSession(sessionId, actorId);
-            String expiredReason = checkActiveOrMarkExpired(session);
+            String expiredReason = checkActiveOrMarkExpired(session, true);
             if (expiredReason != null) {
                 return new SessionMeta(session.getId(), null, 0L, 0, expiredReason);
             }
@@ -259,10 +442,12 @@ public class MultipartUploadService {
             part.setSizeBytes(result.sizeBytes());
             partRepository.save(part);
 
-            if (session.getStatus() == MultipartUploadStatus.INITIATED) {
+            if (session.getStatus() == MultipartUploadStatus.INITIATED
+                    || session.getStatus() == MultipartUploadStatus.PAUSED) {
                 session.setStatus(MultipartUploadStatus.IN_PROGRESS);
-                sessionRepository.save(session);
             }
+            touchSessionActivity(session);
+            sessionRepository.save(session);
         });
 
         return Map.of(
@@ -273,7 +458,19 @@ public class MultipartUploadService {
     }
 
     public FileResponse completeUpload(String sessionId, Long actorId, MultipartCompleteRequest request) {
+        SessionLocator locator = readSessionLocator(sessionId, actorId);
+        if (locator.status() == MultipartUploadStatus.COMPLETED) {
+            return loadIdempotentCompletedFile(locator.sessionPk());
+        }
+
+        StorageSyncResult storageSync = (locator.status() == MultipartUploadStatus.INITIATED
+                || locator.status() == MultipartUploadStatus.IN_PROGRESS
+                || locator.status() == MultipartUploadStatus.PAUSED)
+                ? fetchStoragePartsForReconciliation(locator.s3Key(), locator.s3UploadId())
+                : new StorageSyncResult(List.of(), false);
+
         record CompletionPrep(
+                FileResponse idempotentResponse,
                 Long sessionPk,
                 Long quotaOwnerId,
                 Long targetFileId,
@@ -287,16 +484,32 @@ public class MultipartUploadService {
         ) {
         }
 
-        // Phase A (short tx): claim COMPLETING state, check expiry/ownership/folder/parts without holding DB locks across S3 I/O.
+        // Phase A (short tx): claim COMPLETING state, check idempotency/expiry/ownership/folder/parts without holding DB locks across S3 I/O.
         CompletionPrep prep = txTemplate.execute(tx -> {
             MultipartUploadSession session = lockOwnedSession(sessionId, actorId);
-            String expiredReason = checkActiveOrMarkExpired(session);
+            if (session.getStatus() == MultipartUploadStatus.COMPLETED) {
+                return new CompletionPrep(
+                        loadIdempotentCompletedFile(session.getId()),
+                        session.getId(), null, null, null, null, null, 0L, null, null, null);
+            }
+            if (storageSync.uploadGone()) {
+                markSessionStorageGone(session);
+                return new CompletionPrep(null, session.getId(), null, null, null, null, null, 0L, null, null,
+                        "Multipart upload session no longer exists in storage.");
+            }
+            String expiredReason = checkActiveOrMarkExpired(session, true);
             if (expiredReason != null) {
-                return new CompletionPrep(session.getId(), null, null, null, null, null, 0L, null, null, expiredReason);
+                return new CompletionPrep(null, session.getId(), null, null, null, null, null, 0L, null, null, expiredReason);
             }
 
-            List<S3Service.CompletedPartInfo> validatedParts = validateSubmittedParts(session, request.getParts());
-            String expectedChecksum = resolveCompletionChecksum(session.getExpectedChecksum(), request.getExpectedChecksum());
+            List<MultipartUploadPart> reconciledDbParts = reconcilePartEntities(session, storageSync.parts());
+            List<MultipartCompleteRequest.CompletedPartDto> submittedParts =
+                    request != null ? request.getParts() : null;
+            List<S3Service.CompletedPartInfo> validatedParts =
+                    resolveAuthoritativeCompletionParts(session, storageSync.parts(), reconciledDbParts, submittedParts);
+            String expectedChecksum = resolveCompletionChecksum(
+                    session.getExpectedChecksum(),
+                    request != null ? request.getExpectedChecksum() : null);
 
             Long targetFileId = session.getTargetFile() != null ? session.getTargetFile().getId() : null;
             Long quotaOwnerId = session.getQuotaOwner().getId();
@@ -309,9 +522,11 @@ public class MultipartUploadService {
             }
 
             session.setStatus(MultipartUploadStatus.COMPLETING);
+            touchSessionActivity(session);
             sessionRepository.save(session);
 
             return new CompletionPrep(
+                    null,
                     session.getId(),
                     quotaOwnerId,
                     targetFileId,
@@ -325,6 +540,9 @@ public class MultipartUploadService {
             );
         });
 
+        if (prep != null && prep.idempotentResponse() != null) {
+            return prep.idempotentResponse();
+        }
         if (prep != null && prep.expiredMsg() != null) {
             throw new InvalidRequestException(prep.expiredMsg());
         }
@@ -349,6 +567,9 @@ public class MultipartUploadService {
             return txTemplate.execute(tx -> {
                 MultipartUploadSession session = sessionRepository.findById(prep.sessionPk())
                         .orElseThrow(() -> new ResourceNotFoundException("Upload session not found"));
+                if (session.getStatus() == MultipartUploadStatus.COMPLETED && session.getCompletedFileId() != null) {
+                    return loadIdempotentCompletedFile(session.getId());
+                }
 
                 File targetFile = null;
                 if (prep.targetFileId() != null) {
@@ -358,6 +579,7 @@ public class MultipartUploadService {
                 User quotaOwner = fileService.lockOwner(prep.quotaOwnerId());
 
                 FileResponse response;
+                Long persistedFileId;
                 if (targetFile == null) {
                     Folder destinationFolder = null;
                     if (prep.folderId() != null) {
@@ -381,6 +603,7 @@ public class MultipartUploadService {
                     file.setCurrentVersion(1);
 
                     File saved = fileRepository.saveAndFlush(file);
+                    persistedFileId = saved.getId();
 
                     FileVersion firstVersion = new FileVersion();
                     firstVersion.setFile(saved);
@@ -416,6 +639,7 @@ public class MultipartUploadService {
                     targetFile.setContentType(session.getContentType());
                     targetFile.setCurrentVersion(nextVersion);
                     File saved = fileRepository.saveAndFlush(targetFile);
+                    persistedFileId = saved.getId();
 
                     User actor = userRepository.findById(actorId)
                             .orElseThrow(() -> new ResourceNotFoundException("User not found"));
@@ -425,8 +649,10 @@ public class MultipartUploadService {
                 }
 
                 session.setStatus(MultipartUploadStatus.COMPLETED);
+                session.setCompletedFileId(persistedFileId);
                 session.setReservedBytesActive(false);
                 session.setCompletedAt(LocalDateTime.now());
+                session.setLastActivityAt(LocalDateTime.now());
                 sessionRepository.save(session);
                 partRepository.deleteBySessionId(session.getId());
 
@@ -475,13 +701,250 @@ public class MultipartUploadService {
 
     // ---------------- Helper Methods ----------------
 
+    private record SessionLocator(
+            Long sessionPk,
+            String s3Key,
+            String s3UploadId,
+            MultipartUploadStatus status
+    ) {
+        boolean needsStorageReconciliation() {
+            return status == MultipartUploadStatus.INITIATED
+                    || status == MultipartUploadStatus.IN_PROGRESS
+                    || status == MultipartUploadStatus.PAUSED;
+        }
+    }
+
+    private record StorageSyncResult(List<S3Service.UploadedPartInfo> parts, boolean uploadGone) {
+    }
+
+    private SessionLocator readSessionLocator(String sessionId, Long actorId) {
+        return txTemplate.execute(tx -> {
+            MultipartUploadSession s = sessionRepository.findBySessionIdAndOwnerId(sessionId, actorId)
+                    .orElseThrow(() -> new ResourceNotFoundException("Upload session not found"));
+            return new SessionLocator(s.getId(), s.getS3Key(), s.getS3UploadId(), s.getStatus());
+        });
+    }
+
+    private StorageSyncResult fetchStoragePartsForReconciliation(String s3Key, String s3UploadId) {
+        try {
+            List<S3Service.UploadedPartInfo> listed = s3Service.listUploadedParts(s3Key, s3UploadId);
+            return new StorageSyncResult(listed != null ? listed : List.of(), false);
+        } catch (ResourceNotFoundException goneEx) {
+            return new StorageSyncResult(List.of(), true);
+        }
+    }
+
+    private List<MultipartUploadPart> reconcilePartEntities(MultipartUploadSession session,
+                                                            List<S3Service.UploadedPartInfo> storageParts) {
+        List<MultipartUploadPart> dbParts = partRepository.findBySessionIdOrderByPartNumberAsc(session.getId());
+        if (storageParts == null || storageParts.isEmpty()) {
+            return dbParts;
+        }
+
+        Map<Integer, S3Service.UploadedPartInfo> byPartNum = new TreeMap<>();
+        for (S3Service.UploadedPartInfo sp : storageParts) {
+            if (sp.partNumber() >= 1 && sp.partNumber() <= session.getTotalParts()
+                    && sp.eTag() != null && !sp.eTag().isBlank()) {
+                byPartNum.put(sp.partNumber(), sp);
+            }
+        }
+
+        Map<Integer, MultipartUploadPart> dbByNum = new HashMap<>();
+        for (MultipartUploadPart dp : dbParts) {
+            if (!byPartNum.containsKey(dp.getPartNumber())) {
+                partRepository.delete(dp);
+            } else {
+                dbByNum.put(dp.getPartNumber(), dp);
+            }
+        }
+
+        List<MultipartUploadPart> synced = new ArrayList<>(byPartNum.size());
+        for (S3Service.UploadedPartInfo sp : byPartNum.values()) {
+            MultipartUploadPart entity = dbByNum.get(sp.partNumber());
+            long size = sp.sizeBytes() > 0 ? sp.sizeBytes() : computeExpectedPartSize(session, sp.partNumber());
+            if (entity == null) {
+                entity = new MultipartUploadPart();
+                entity.setSession(session);
+                entity.setPartNumber(sp.partNumber());
+                entity.setETag(sp.eTag());
+                entity.setSizeBytes(size);
+                entity = partRepository.save(entity);
+            } else if (!Objects.equals(stripQuotes(entity.getETag()), stripQuotes(sp.eTag()))
+                    || !Objects.equals(entity.getSizeBytes(), size)) {
+                entity.setETag(sp.eTag());
+                entity.setSizeBytes(size);
+                entity = partRepository.save(entity);
+            }
+            synced.add(entity);
+        }
+        return synced;
+    }
+
+    private List<S3Service.CompletedPartInfo> resolveAuthoritativeCompletionParts(
+            MultipartUploadSession session,
+            List<S3Service.UploadedPartInfo> storageParts,
+            List<MultipartUploadPart> dbParts,
+            List<MultipartCompleteRequest.CompletedPartDto> submitted) {
+        int expectedCount = session.getTotalParts();
+        if (storageParts != null && !storageParts.isEmpty()) {
+            Map<Integer, String> authMap = new TreeMap<>();
+            for (S3Service.UploadedPartInfo sp : storageParts) {
+                if (sp.eTag() != null && !sp.eTag().isBlank()) {
+                    authMap.put(sp.partNumber(), sp.eTag());
+                }
+            }
+            if (submitted != null && !submitted.isEmpty()) {
+                Map<Integer, String> clientCheck = new TreeMap<>();
+                for (MultipartCompleteRequest.CompletedPartDto dto : submitted) {
+                    int num = dto.getPartNumber();
+                    if (num < 1 || num > expectedCount) {
+                        throw new InvalidRequestException("Part number " + num + " is out of valid range 1.." + expectedCount + ".");
+                    }
+                    if (clientCheck.containsKey(num)) {
+                        throw new InvalidRequestException("Duplicate part number " + num + " submitted.");
+                    }
+                    String expectedEtag = authMap.get(num);
+                    if (expectedEtag == null) {
+                        throw new InvalidRequestException("Part " + num + " has not been uploaded to storage.");
+                    }
+                    if (!stripQuotes(expectedEtag).equalsIgnoreCase(stripQuotes(dto.getETag()))) {
+                        throw new InvalidRequestException("Part " + num + " ETag does not match stored object part.");
+                    }
+                    clientCheck.put(num, dto.getETag().trim());
+                }
+            }
+            List<S3Service.CompletedPartInfo> result = new ArrayList<>(expectedCount);
+            for (int i = 1; i <= expectedCount; i++) {
+                String eTag = authMap.get(i);
+                if (eTag == null || eTag.isBlank()) {
+                    throw new InvalidRequestException("Missing uploaded part " + i + " in storage.");
+                }
+                result.add(new S3Service.CompletedPartInfo(i, eTag));
+            }
+            return result;
+        }
+
+        // Fallback when storage listing returns empty (e.g. mocked storage in tests or DB-only verification)
+        if (submitted != null && !submitted.isEmpty()) {
+            return validateSubmittedParts(session, submitted);
+        }
+        Map<Integer, String> fromDb = new TreeMap<>();
+        for (MultipartUploadPart p : dbParts) {
+            fromDb.put(p.getPartNumber(), p.getETag());
+        }
+        List<S3Service.CompletedPartInfo> result = new ArrayList<>(expectedCount);
+        for (int i = 1; i <= expectedCount; i++) {
+            String etag = fromDb.get(i);
+            if (etag == null || etag.isBlank()) {
+                throw new InvalidRequestException("Missing uploaded part " + i + ".");
+            }
+            result.add(new S3Service.CompletedPartInfo(i, etag));
+        }
+        return result;
+    }
+
+    private FileResponse loadIdempotentCompletedFile(Long sessionPk) {
+        MultipartUploadSession session = sessionRepository.findById(sessionPk)
+                .orElseThrow(() -> new ResourceNotFoundException("Upload session not found"));
+        if (session.getCompletedFileId() != null) {
+            File file = fileRepository.findById(session.getCompletedFileId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Completed file record no longer exists."));
+            return FileResponse.from(file);
+        }
+        throw new InvalidRequestException("Upload session is already completed.");
+    }
+
+    private MultipartSessionStatusResponse buildStatusResponse(MultipartUploadSession session,
+                                                                List<MultipartUploadPart> parts) {
+        Map<Integer, MultipartUploadPart> byNum = new TreeMap<>();
+        for (MultipartUploadPart p : parts) {
+            if (p.getPartNumber() >= 1 && p.getPartNumber() <= session.getTotalParts()) {
+                byNum.put(p.getPartNumber(), p);
+            }
+        }
+
+        List<MultipartSessionStatusResponse.CompletedPartSummary> completed = new ArrayList<>(byNum.size());
+        List<Integer> missing = new ArrayList<>();
+        long uploadedBytes = 0L;
+
+        for (int i = 1; i <= session.getTotalParts(); i++) {
+            MultipartUploadPart part = byNum.get(i);
+            if (part != null) {
+                long size = part.getSizeBytes() != null && part.getSizeBytes() > 0
+                        ? part.getSizeBytes()
+                        : computeExpectedPartSize(session, i);
+                uploadedBytes += size;
+                completed.add(new MultipartSessionStatusResponse.CompletedPartSummary(
+                        i, part.getETag(), size));
+            } else {
+                missing.add(i);
+            }
+        }
+        if (session.getStatus() == MultipartUploadStatus.COMPLETED) {
+            uploadedBytes = session.getDeclaredSize();
+            missing = List.of();
+        } else {
+            uploadedBytes = Math.min(session.getDeclaredSize(), uploadedBytes);
+        }
+
+        return new MultipartSessionStatusResponse(
+                session.getSessionId(),
+                session.getS3UploadId(),
+                session.getS3Key(),
+                s3Service.getUploadMode(),
+                s3Service.getStorageProvider(),
+                session.getTargetFile() != null ? session.getTargetFile().getId() : null,
+                session.getFolderId(),
+                session.getOriginalName(),
+                session.getContentType(),
+                session.getDeclaredSize(),
+                session.getFileLastModified(),
+                session.getPartSizeBytes(),
+                session.getTotalParts(),
+                session.getStatus(),
+                session.getCompletedFileId(),
+                uploadedBytes,
+                completed,
+                missing,
+                session.getCreatedAt(),
+                session.getLastActivityAt(),
+                session.getExpiresAt()
+        );
+    }
+
+    private long computeExpectedPartSize(MultipartUploadSession session, int partNumber) {
+        long start = (partNumber - 1L) * session.getPartSizeBytes();
+        return Math.max(0L, Math.min(session.getPartSizeBytes(), session.getDeclaredSize() - start));
+    }
+
+    private void touchSessionActivity(MultipartUploadSession session) {
+        LocalDateTime now = LocalDateTime.now();
+        session.setLastActivityAt(now);
+        session.setExpiresAt(now.plusHours(Math.max(1L, sessionExpiryHours)));
+    }
+
+    private void markSessionStorageGone(MultipartUploadSession session) {
+        partRepository.deleteBySessionId(session.getId());
+        session.setStatus(MultipartUploadStatus.EXPIRED);
+        session.setReservedBytesActive(false);
+        sessionRepository.save(session);
+    }
+
+    private void expireSessionEntity(MultipartUploadSession session) {
+        safeAbortStorage(session.getS3Key(), session.getS3UploadId());
+        partRepository.deleteBySessionId(session.getId());
+        session.setStatus(MultipartUploadStatus.EXPIRED);
+        session.setReservedBytesActive(false);
+        sessionRepository.save(session);
+    }
+
     private MultipartUploadSession lockOwnedSession(String sessionId, Long actorId) {
         return sessionRepository.findBySessionIdAndOwnerIdForUpdate(sessionId, actorId)
                 .or(() -> sessionRepository.findBySessionIdAndOwnerId(sessionId, actorId))
                 .orElseThrow(() -> new ResourceNotFoundException("Upload session not found"));
     }
 
-    private String checkActiveOrMarkExpired(MultipartUploadSession session) {
+    private String checkActiveOrMarkExpired(MultipartUploadSession session, boolean allowPaused) {
         if (session.getStatus() == MultipartUploadStatus.COMPLETED) {
             throw new InvalidRequestException("Upload session is already completed.");
         }
@@ -494,15 +957,14 @@ public class MultipartUploadService {
         if (session.getStatus() == MultipartUploadStatus.FAILED) {
             throw new InvalidRequestException("Upload session has failed and cannot be resumed.");
         }
+        if (!allowPaused && session.getStatus() == MultipartUploadStatus.PAUSED) {
+            throw new InvalidRequestException("Upload session is paused.");
+        }
         if (session.getStatus() == MultipartUploadStatus.EXPIRED) {
             return "Upload session has expired.";
         }
-        if (!session.getExpiresAt().isAfter(LocalDateTime.now())) {
-            safeAbortStorage(session.getS3Key(), session.getS3UploadId());
-            partRepository.deleteBySessionId(session.getId());
-            session.setStatus(MultipartUploadStatus.EXPIRED);
-            session.setReservedBytesActive(false);
-            sessionRepository.save(session);
+        if (session.getExpiresAt() != null && !session.getExpiresAt().isAfter(LocalDateTime.now())) {
+            expireSessionEntity(session);
             return "Upload session has expired.";
         }
         return null;
@@ -512,11 +974,7 @@ public class MultipartUploadService {
         List<MultipartUploadSession> stale = sessionRepository.findExpiredActiveSessionsForOwner(
                 quotaOwnerId, LocalDateTime.now());
         for (MultipartUploadSession s : stale) {
-            safeAbortStorage(s.getS3Key(), s.getS3UploadId());
-            partRepository.deleteBySessionId(s.getId());
-            s.setStatus(MultipartUploadStatus.EXPIRED);
-            s.setReservedBytesActive(false);
-            sessionRepository.save(s);
+            expireSessionEntity(s);
         }
     }
 
@@ -545,14 +1003,13 @@ public class MultipartUploadService {
             return false;
         }
         MultipartUploadSession s = opt.get();
-        if (!s.isReservedBytesActive() || s.getExpiresAt().isAfter(LocalDateTime.now())) {
+        if (!s.isReservedBytesActive()
+                || s.getStatus() == MultipartUploadStatus.COMPLETING
+                || s.getStatus() == MultipartUploadStatus.COMPLETED
+                || (s.getExpiresAt() != null && s.getExpiresAt().isAfter(LocalDateTime.now()))) {
             return false;
         }
-        safeAbortStorage(s.getS3Key(), s.getS3UploadId());
-        partRepository.deleteBySessionId(s.getId());
-        s.setStatus(MultipartUploadStatus.EXPIRED);
-        s.setReservedBytesActive(false);
-        sessionRepository.save(s);
+        expireSessionEntity(s);
         return true;
     }
 
@@ -622,6 +1079,17 @@ public class MultipartUploadService {
             throw new InvalidRequestException("Completion checksum does not match upload initialization checksum.");
         }
         return normalizedReq != null ? normalizedReq : initChecksum;
+    }
+
+    private String stripQuotes(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.length() >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+            return trimmed.substring(1, trimmed.length() - 1);
+        }
+        return trimmed;
     }
 
     private void safeAbortStorage(String s3Key, String uploadId) {

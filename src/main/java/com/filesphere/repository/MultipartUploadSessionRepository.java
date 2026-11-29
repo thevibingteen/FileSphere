@@ -22,16 +22,37 @@ public interface MultipartUploadSessionRepository extends JpaRepository<Multipar
 
     @Query("select coalesce(sum(s.declaredSize), 0L) from MultipartUploadSession s " +
            "where s.quotaOwner.id = :ownerId and s.reservedBytesActive = true " +
-           "and s.status in (com.filesphere.entity.MultipartUploadStatus.INITIATED, com.filesphere.entity.MultipartUploadStatus.IN_PROGRESS, com.filesphere.entity.MultipartUploadStatus.COMPLETING) " +
+           "and s.status in (com.filesphere.entity.MultipartUploadStatus.INITIATED, " +
+           "com.filesphere.entity.MultipartUploadStatus.IN_PROGRESS, " +
+           "com.filesphere.entity.MultipartUploadStatus.PAUSED, " +
+           "com.filesphere.entity.MultipartUploadStatus.COMPLETING) " +
            "and s.expiresAt > :now")
     long sumActiveReservedBytesByOwner(@Param("ownerId") Long ownerId, @Param("now") LocalDateTime now);
 
+    @Query("select s from MultipartUploadSession s where s.owner.id = :ownerId and s.reservedBytesActive = true " +
+           "and s.status in (com.filesphere.entity.MultipartUploadStatus.INITIATED, " +
+           "com.filesphere.entity.MultipartUploadStatus.IN_PROGRESS, " +
+           "com.filesphere.entity.MultipartUploadStatus.PAUSED, " +
+           "com.filesphere.entity.MultipartUploadStatus.COMPLETING) " +
+           "and s.expiresAt > :now " +
+           "order by coalesce(s.lastActivityAt, s.createdAt) desc")
+    List<MultipartUploadSession> findActiveSessionsByOwner(@Param("ownerId") Long ownerId,
+                                                           @Param("now") LocalDateTime now);
+
     @Query("select s from MultipartUploadSession s where s.quotaOwner.id = :ownerId " +
-           "and s.reservedBytesActive = true and s.expiresAt <= :now")
+           "and s.reservedBytesActive = true " +
+           "and s.status in (com.filesphere.entity.MultipartUploadStatus.INITIATED, " +
+           "com.filesphere.entity.MultipartUploadStatus.IN_PROGRESS, " +
+           "com.filesphere.entity.MultipartUploadStatus.PAUSED) " +
+           "and s.expiresAt <= :now")
     List<MultipartUploadSession> findExpiredActiveSessionsForOwner(@Param("ownerId") Long ownerId,
                                                                    @Param("now") LocalDateTime now);
 
-    @Query("select s from MultipartUploadSession s where s.reservedBytesActive = true and s.expiresAt <= :now")
+    @Query("select s from MultipartUploadSession s where s.reservedBytesActive = true " +
+           "and s.status in (com.filesphere.entity.MultipartUploadStatus.INITIATED, " +
+           "com.filesphere.entity.MultipartUploadStatus.IN_PROGRESS, " +
+           "com.filesphere.entity.MultipartUploadStatus.PAUSED) " +
+           "and s.expiresAt <= :now")
     List<MultipartUploadSession> findExpiredActiveSessions(@Param("now") LocalDateTime now);
 
     List<MultipartUploadSession> findByTargetFileId(Long targetFileId);

@@ -23,6 +23,9 @@ public class MultipartInitRequest {
     @Size(max = 64, message = "Expected checksum must be a valid SHA-256 hex digest")
     private String expectedChecksum;
 
+    @Min(value = 0, message = "fileLastModified must be non-negative")
+    private Long fileLastModified;
+
     public String getFilename() {
         return filename;
     }
@@ -61,5 +64,13 @@ public class MultipartInitRequest {
 
     public void setExpectedChecksum(String expectedChecksum) {
         this.expectedChecksum = expectedChecksum;
+    }
+
+    public Long getFileLastModified() {
+        return fileLastModified;
+    }
+
+    public void setFileLastModified(Long fileLastModified) {
+        this.fileLastModified = fileLastModified;
     }
 }

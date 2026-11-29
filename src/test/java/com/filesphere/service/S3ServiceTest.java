@@ -2,6 +2,7 @@ package com.filesphere.service;
 
 import com.filesphere.config.S3Config;
 import com.filesphere.exception.InvalidRequestException;
+import com.filesphere.exception.ResourceNotFoundException;
 import com.filesphere.exception.StorageException;
 import com.filesphere.util.FileUtils;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -311,5 +312,64 @@ class S3ServiceTest {
         S3Config badSpaces = new S3Config();
         ReflectionTestUtils.setField(badSpaces, "region", "ap south 1");
         assertThrows(IllegalStateException.class, badSpaces::s3Presigner);
+    }
+
+    @Test
+    void s3ListUploadedParts_paginatesAcrossPages_andMapsNoSuchUploadToNotFound() {
+        S3Service service = createS3Service("");
+
+        ListPartsResponse page1 = ListPartsResponse.builder()
+                .isTruncated(true)
+                .nextPartNumberMarker(2)
+                .parts(
+                        Part.builder().partNumber(1).eTag("\"e1\"").size(5_242_880L).build(),
+                        Part.builder().partNumber(2).eTag("\"e2\"").size(5_242_880L).build())
+                .build();
+        ListPartsResponse page2 = ListPartsResponse.builder()
+                .isTruncated(false)
+                .parts(Part.builder().partNumber(3).eTag("e3").size(1024L).build())
+                .build();
+
+        when(s3Client.listParts(any(ListPartsRequest.class))).thenReturn(page1, page2);
+
+        List<S3Service.UploadedPartInfo> listed = service.listUploadedParts("users/1/movie.mkv", "up-paginated");
+        assertEquals(3, listed.size());
+        assertEquals(1, listed.get(0).partNumber());
+        assertEquals("\"e1\"", listed.get(0).eTag());
+        assertEquals(3, listed.get(2).partNumber());
+        assertEquals("\"e3\"", listed.get(2).eTag());
+        assertEquals(1024L, listed.get(2).sizeBytes());
+
+        ArgumentCaptor<ListPartsRequest> captor = ArgumentCaptor.forClass(ListPartsRequest.class);
+        verify(s3Client, times(2)).listParts(captor.capture());
+        assertNull(captor.getAllValues().get(0).partNumberMarker());
+        assertEquals(2, captor.getAllValues().get(1).partNumberMarker());
+
+        AwsServiceException gone = S3Exception.builder()
+                .statusCode(404)
+                .awsErrorDetails(AwsErrorDetails.builder().errorCode("NoSuchUpload").errorMessage("gone").build())
+                .build();
+        when(s3Client.listParts(any(ListPartsRequest.class))).thenThrow(gone);
+        assertThrows(ResourceNotFoundException.class, () -> service.listUploadedParts("users/1/movie.mkv", "up-gone"));
+    }
+
+    @Test
+    void localListUploadedParts_scansStagingDirectoryCleanly() throws Exception {
+        S3Service service = createLocalService();
+        String key = "users/5/folders/root/local-resume.mkv";
+        String uploadId = service.initiateMultipartUpload(key, "video/x-matroska");
+
+        byte[] p1 = "PART1-BYTES".getBytes(StandardCharsets.UTF_8);
+        byte[] p2 = "PART2-BYTES".getBytes(StandardCharsets.UTF_8);
+        var r1 = service.uploadLocalMultipartPart(uploadId, 1, new ByteArrayInputStream(p1));
+        var r2 = service.uploadLocalMultipartPart(uploadId, 2, new ByteArrayInputStream(p2));
+
+        List<S3Service.UploadedPartInfo> recovered = service.listUploadedParts(key, uploadId);
+        assertEquals(2, recovered.size());
+        assertEquals(1, recovered.get(0).partNumber());
+        assertEquals(r1.eTag(), recovered.get(0).eTag());
+        assertEquals(p1.length, recovered.get(0).sizeBytes());
+        assertEquals(2, recovered.get(1).partNumber());
+        assertEquals(r2.eTag(), recovered.get(1).eTag());
     }
 }

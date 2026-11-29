@@ -80,6 +80,15 @@ public class MultipartUploadSession {
     @Column(name = "expires_at", nullable = false)
     private LocalDateTime expiresAt;
 
+    @Column(name = "file_last_modified")
+    private Long fileLastModified;
+
+    @Column(name = "last_activity_at")
+    private LocalDateTime lastActivityAt;
+
+    @Column(name = "completed_file_id")
+    private Long completedFileId;
+
     @Column(name = "completed_at")
     private LocalDateTime completedAt;
 
@@ -229,5 +238,29 @@ public class MultipartUploadSession {
 
     public void setCompletedAt(LocalDateTime completedAt) {
         this.completedAt = completedAt;
+    }
+
+    public Long getFileLastModified() {
+        return fileLastModified;
+    }
+
+    public void setFileLastModified(Long fileLastModified) {
+        this.fileLastModified = fileLastModified;
+    }
+
+    public LocalDateTime getLastActivityAt() {
+        return lastActivityAt;
+    }
+
+    public void setLastActivityAt(LocalDateTime lastActivityAt) {
+        this.lastActivityAt = lastActivityAt;
+    }
+
+    public Long getCompletedFileId() {
+        return completedFileId;
+    }
+
+    public void setCompletedFileId(Long completedFileId) {
+        this.completedFileId = completedFileId;
     }
 }

@@ -1,9 +1,12 @@
 package com.filesphere.entity;
 
-/** Lifecycle states for a multipart upload session. */
+/**
+ * Lifecycle states of a persisted multipart upload session.
+ */
 public enum MultipartUploadStatus {
     INITIATED,
     IN_PROGRESS,
+    PAUSED,
     COMPLETING,
     COMPLETED,
     ABORTED,
