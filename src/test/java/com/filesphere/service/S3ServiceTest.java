@@ -1,8 +1,11 @@
 package com.filesphere.service;
 
+import com.filesphere.config.S3Config;
 import com.filesphere.exception.InvalidRequestException;
 import com.filesphere.exception.StorageException;
 import com.filesphere.util.FileUtils;
+import org.springframework.test.util.ReflectionTestUtils;
+import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
@@ -250,5 +253,63 @@ class S3ServiceTest {
         // Tamper detection / wrong uploadId
         assertThrows(StorageException.class, () ->
                 service.uploadLocalMultipartPart("../escape", 1, new ByteArrayInputStream(part1)));
+    }
+
+    @Test
+    void s3ErrorTranslation_distinguishesCredentialsBucketRegionAndAccessDeniedWithoutSecrets() {
+        S3Service service = createS3Service("");
+
+        // 1. Wrong bucket (404 NoSuchBucket)
+        AwsServiceException noBucket = S3Exception.builder()
+                .statusCode(404)
+                .awsErrorDetails(AwsErrorDetails.builder().errorCode("NoSuchBucket").errorMessage("bucket missing").build())
+                .build();
+        doThrow(noBucket).when(s3Client).putObject(any(PutObjectRequest.class), any(RequestBody.class));
+        StorageException bucketEx = assertThrows(StorageException.class, () ->
+                service.uploadObject("k.txt", new byte[]{1}, "text/plain"));
+        assertTrue(bucketEx.getMessage().toLowerCase().contains("bucket"));
+
+        // 2. Wrong region (301 PermanentRedirect)
+        AwsServiceException wrongRegion = S3Exception.builder()
+                .statusCode(301)
+                .awsErrorDetails(AwsErrorDetails.builder().errorCode("PermanentRedirect").errorMessage("wrong endpoint").build())
+                .build();
+        doThrow(wrongRegion).when(s3Client).putObject(any(PutObjectRequest.class), any(RequestBody.class));
+        StorageException regionEx = assertThrows(StorageException.class, () ->
+                service.uploadObject("k.txt", new byte[]{1}, "text/plain"));
+        assertTrue(regionEx.getMessage().toLowerCase().contains("region mismatch"));
+
+        // 3. Permission denied (403 AccessDenied) must NOT leak sensitive internals/keys
+        AwsServiceException accessDenied = S3Exception.builder()
+                .statusCode(403)
+                .awsErrorDetails(AwsErrorDetails.builder()
+                        .errorCode("AccessDenied")
+                        .errorMessage("Access Denied for AKIAIOSFODNN7EXAMPLE")
+                        .build())
+                .build();
+        doThrow(accessDenied).when(s3Client).putObject(any(PutObjectRequest.class), any(RequestBody.class));
+        StorageException deniedEx = assertThrows(StorageException.class, () ->
+                service.uploadObject("k.txt", new byte[]{1}, "text/plain"));
+        assertTrue(deniedEx.getMessage().toLowerCase().contains("access denied"));
+        assertFalse(deniedEx.getMessage().contains("AKIA"));
+
+        // 4. Missing/expired AWS credentials must return clear error without exposing raw cache/secrets
+        doThrow(SdkClientException.create("Unable to load credentials from login_session cache supersecret999"))
+                .when(s3Client).putObject(any(PutObjectRequest.class), any(RequestBody.class));
+        StorageException credsEx = assertThrows(StorageException.class, () ->
+                service.uploadObject("k.txt", new byte[]{1}, "text/plain"));
+        assertTrue(credsEx.getMessage().toLowerCase().contains("credentials"));
+        assertFalse(credsEx.getMessage().contains("supersecret999"));
+    }
+
+    @Test
+    void s3Config_rejectsBlankOrMalformedAwsRegion() {
+        S3Config badBlank = new S3Config();
+        ReflectionTestUtils.setField(badBlank, "region", "   ");
+        assertThrows(IllegalStateException.class, badBlank::s3Client);
+
+        S3Config badSpaces = new S3Config();
+        ReflectionTestUtils.setField(badSpaces, "region", "ap south 1");
+        assertThrows(IllegalStateException.class, badSpaces::s3Presigner);
     }
 }

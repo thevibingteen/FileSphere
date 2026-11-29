@@ -157,7 +157,7 @@ public class S3Service {
                         .key(key)
                         .build());
             } catch (SdkException e) {
-                throw new StorageException("Could not delete object from AWS S3.", e);
+                throw translateS3Exception("delete object", e);
             }
             return;
         }
@@ -178,7 +178,7 @@ public class S3Service {
                                 .build());
                 return response;
             } catch (SdkException e) {
-                throw new StorageException("Could not read object from AWS S3.", e);
+                throw translateS3Exception("download object", e);
             }
         }
         return getLocalDecryptedStream(key);
@@ -209,7 +209,7 @@ public class S3Service {
             PresignedGetObjectRequest presigned = s3Presigner.presignGetObject(presignRequest);
             return presigned.url().toString();
         } catch (SdkException e) {
-            throw new StorageException("Could not generate presigned download URL.", e);
+            throw translateS3Exception("generate presigned download URL", e);
         }
     }
 
@@ -229,7 +229,7 @@ public class S3Service {
                 CreateMultipartUploadResponse resp = s3Client.createMultipartUpload(builder.build());
                 return resp.uploadId();
             } catch (SdkException e) {
-                throw new StorageException("Could not initiate AWS S3 multipart upload.", e);
+                throw translateS3Exception("initiate multipart upload", e);
             }
         }
 
@@ -262,7 +262,7 @@ public class S3Service {
             PresignedUploadPartRequest presigned = s3Presigner.presignUploadPart(presignRequest);
             return presigned.url().toString();
         } catch (SdkException e) {
-            throw new StorageException("Could not generate presigned part upload URL.", e);
+            throw translateS3Exception("generate presigned part URL", e);
         }
     }
 
@@ -326,7 +326,7 @@ public class S3Service {
                 }
                 throw new StorageException("Could not abort AWS S3 multipart upload.", e);
             } catch (SdkException e) {
-                throw new StorageException("Could not abort AWS S3 multipart upload.", e);
+                throw translateS3Exception("abort multipart upload", e);
             }
             return;
         }
@@ -351,7 +351,7 @@ public class S3Service {
             PutObjectResponse response = s3Client.putObject(builder.build(), RequestBody.fromBytes(content));
             return response.versionId() != null ? response.versionId() : sanitizeEtag(response.eTag());
         } catch (SdkException e) {
-            throw new StorageException("Could not upload file to AWS S3.", e);
+            throw translateS3Exception("upload object", e);
         }
     }
 
@@ -377,7 +377,7 @@ public class S3Service {
                     .multipartUpload(CompletedMultipartUpload.builder().parts(sdkParts).build())
                     .build());
         } catch (SdkException e) {
-            throw new StorageException("Could not complete AWS S3 multipart upload.", e);
+            throw translateS3Exception("complete multipart upload", e);
         }
 
         try {
@@ -411,10 +411,77 @@ public class S3Service {
             return new CompletedMultipartResult(versionId, actualSize, actualChecksum);
         } catch (InvalidRequestException e) {
             throw e;
-        } catch (IOException | SdkException e) {
+        } catch (SdkException e) {
+            safeDeleteS3Object(key);
+            throw translateS3Exception("verify completed multipart object", e);
+        } catch (IOException e) {
             safeDeleteS3Object(key);
             throw new StorageException("Could not verify completed AWS S3 object integrity.", e);
         }
+    }
+
+    private StorageException translateS3Exception(String operation, SdkException e) {
+        if (e instanceof S3Exception s3Ex) {
+            int status = s3Ex.statusCode();
+            String code = s3Ex.awsErrorDetails() != null && s3Ex.awsErrorDetails().errorCode() != null
+                    ? s3Ex.awsErrorDetails().errorCode()
+                    : "";
+
+            if (status == 301 || "PermanentRedirect".equalsIgnoreCase(code)
+                    || "AuthorizationHeaderMalformed".equalsIgnoreCase(code)) {
+                return new StorageException(
+                        "AWS S3 region mismatch during " + operation + ": verify AWS_REGION matches the bucket region.", e);
+            }
+            if (status == 404 && "NoSuchBucket".equalsIgnoreCase(code)) {
+                return new StorageException(
+                        "AWS S3 configuration error during " + operation + ": configured bucket was not found.", e);
+            }
+            if (status == 404 || "NoSuchKey".equalsIgnoreCase(code) || "NoSuchUpload".equalsIgnoreCase(code)) {
+                return new StorageException(
+                        "Requested object or upload session was not found in AWS S3 during " + operation + ".", e);
+            }
+            if ("ExpiredToken".equalsIgnoreCase(code) || "InvalidToken".equalsIgnoreCase(code)
+                    || "InvalidAccessKeyId".equalsIgnoreCase(code)
+                    || "SignatureDoesNotMatch".equalsIgnoreCase(code)
+                    || "UnrecognizedClientException".equalsIgnoreCase(code)) {
+                return new StorageException(
+                        "AWS authentication failed during S3 " + operation + ": credentials are missing, invalid, or expired.", e);
+            }
+            if (status == 403 || "AccessDenied".equalsIgnoreCase(code) || "AllAccessDisabled".equalsIgnoreCase(code)) {
+                return new StorageException(
+                        "AWS S3 access denied during " + operation + ": insufficient IAM or bucket permissions.", e);
+            }
+            return new StorageException("Could not " + operation + " in AWS S3 (HTTP " + status + ").", e);
+        }
+
+        StringBuilder traceText = new StringBuilder();
+        Throwable cur = e;
+        while (cur != null) {
+            traceText.append(cur.getClass().getName().toLowerCase(Locale.ROOT)).append(' ');
+            if (cur.getMessage() != null) {
+                traceText.append(cur.getMessage().toLowerCase(Locale.ROOT)).append(' ');
+            }
+            cur = cur.getCause();
+        }
+        String joined = traceText.toString();
+        if (joined.contains("unable to load credentials")
+                || joined.contains("login_session")
+                || joined.contains("signin")
+                || joined.contains("credential")
+                || joined.contains("token")
+                || joined.contains("unauthorized")) {
+            return new StorageException(
+                    "AWS credentials are missing, invalid, or expired during S3 " + operation
+                            + " (sign in with AWS CLI or configure IAM credentials).", e);
+        }
+        if (joined.contains("unknownhost")
+                || joined.contains("unable to execute http request")
+                || joined.contains("region")
+                || joined.contains("endpoint")) {
+            return new StorageException(
+                    "Could not reach AWS S3 during " + operation + " (verify AWS_REGION and network connectivity).", e);
+        }
+        return new StorageException("AWS S3 storage error during " + operation + ".", e);
     }
 
     private void safeDeleteS3Object(String key) {

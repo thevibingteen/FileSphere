@@ -17,9 +17,9 @@
    ```
    `ExposeHeaders` MUST include `ETag` so the browser JS uploader can collect each uploaded part's ETag for `/complete`.
 5. **Lifecycle**: apply `deploy/aws/s3-lifecycle.json` (aborts abandoned multipart uploads after 7 days and expires noncurrent versions after 90 days; application cleanup also aborts expired sessions on schedule).
-6. **Local development credentials**: IAM → Users → create a *dedicated* user (no console access) → attach the policy from
-   `deploy/aws/iam-policy-filesphere-app.json` → create an access key → run `aws configure` (or use `STORAGE_PROVIDER=local` + `FILESPHERE_ENCRYPTION_KEY` offline).
-   Keys live in `~/.aws/credentials` or environment variables — **never in the project, never on GitHub**.
+6. **Local development credentials (temporary credentials preferred)**:
+   - Recommended: sign in via AWS CLI v2 console login (`aws login --profile filesphere-dev`), attach your IAM S3 policy plus `SignInLocalDevelopmentAccess`, and set `AWS_PROFILE=filesphere-dev` in your shell environment. `pom.xml` includes `software.amazon.awssdk:signin` so `DefaultCredentialsProvider` reads and refreshes temporary `login_session` credentials automatically with zero permanent access keys.
+   - Offline alternative: use `STORAGE_PROVIDER=local` + `FILESPHERE_ENCRYPTION_KEY` (no AWS credentials needed).
 7. **Production**: attach an **IAM role** to EC2 instead of static keys (see `docs/PHASE14-DEPLOYMENT.md`), set `STORAGE_PROVIDER=s3`, `AWS_REGION`, and `AWS_S3_BUCKET_NAME`.
 8. **Test privacy**: upload a file, copy its S3 "Object URL", open it in a private window → must show *AccessDenied* (downloads only work through authorized API endpoints or short-lived presigned URLs).
 
