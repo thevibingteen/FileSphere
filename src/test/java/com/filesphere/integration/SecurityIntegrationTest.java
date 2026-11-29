@@ -129,4 +129,26 @@ class SecurityIntegrationTest extends AbstractIntegrationTest {
                 .andExpect(jsonPath("$.trace").doesNotExist())
                 .andExpect(jsonPath("$.exception").doesNotExist());
     }
+
+    @Test
+    void faviconAndAllStaticPages_areAccessibleAndFreeOfOldBranding() throws Exception {
+        mvc.perform(get("/favicon.ico")).andExpect(status().isOk());
+        mvc.perform(get("/")).andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.forwardedUrl("index.html"));
+
+        String[] pages = {
+                "/index.html", "/login.html", "/register.html", "/dashboard.html",
+                "/files.html", "/shared.html", "/trash.html", "/activity.html", "/profile.html"
+        };
+        for (String page : pages) {
+            String html = mvc.perform(get(page))
+                    .andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString();
+            org.junit.jupiter.api.Assertions.assertTrue(html.contains("FileSphere"), "Missing FileSphere branding in " + page);
+            org.junit.jupiter.api.Assertions.assertFalse(html.toLowerCase().contains("cloudvault"), "Unexpected old brand in " + page);
+        }
+
+        String landingHtml = mvc.perform(get("/index.html")).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        org.junit.jupiter.api.Assertions.assertTrue(landingHtml.contains("Your Files. Your Space. Your Control."));
+    }
 }

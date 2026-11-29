@@ -4,82 +4,96 @@ if (!isLoggedIn()) {
 
 const sharedContainer = document.getElementById('shared-container');
 
-function el(tag, opts = {}) {
-    const node = document.createElement(tag);
-    if (opts.text !== undefined) node.textContent = opts.text;
-    if (opts.className) node.className = opts.className;
-    if (opts.onClick) node.addEventListener('click', opts.onClick);
-    return node;
-}
-
-function clear(container) {
-    while (container.firstChild) container.removeChild(container.firstChild);
-}
-
 async function loadShared() {
-    clear(sharedContainer);
-    sharedContainer.appendChild(document.createTextNode('Loading...'));
+    fsClear(sharedContainer);
+    sharedContainer.appendChild(fsEl('div', { className: 'card', text: 'Loading shared files...' }));
 
     try {
         const response = await authFetch('/api/shared');
         const shares = await response.json();
         if (!response.ok) throw new Error(shares.message || 'Could not load shared files');
 
-        clear(sharedContainer);
+        fsClear(sharedContainer);
 
         if (shares.length === 0) {
-            sharedContainer.appendChild(el('div', { className: 'empty-state', text: 'No one has shared any files with you yet.' }));
+            sharedContainer.appendChild(fsEmptyState({
+                icon: 'shared',
+                title: 'Nothing shared with you yet',
+                description: 'When collaborators share files directly with your account, they will appear here with their permission level.',
+            }));
             return;
         }
 
+        const scroll = fsEl('div', { className: 'table-scroll' });
         const table = document.createElement('table');
         const thead = document.createElement('thead');
         const headRow = document.createElement('tr');
-        ['File', 'Shared by', 'Permission', 'Expires', 'Actions'].forEach(h => headRow.appendChild(el('th', { text: h })));
+        ['File', 'Shared by', 'Permission', 'Expires', 'Actions'].forEach(h =>
+            headRow.appendChild(fsEl('th', { text: h }))
+        );
         thead.appendChild(headRow);
         table.appendChild(thead);
 
         const tbody = document.createElement('tbody');
         shares.forEach(s => {
             const tr = document.createElement('tr');
-            tr.appendChild(el('td', { text: s.fileName }));
-            tr.appendChild(el('td', { text: s.sharedByName || '-' }));
-            tr.appendChild(el('td', { text: s.permission }));
-            tr.appendChild(el('td', { text: s.expiresAt ? new Date(s.expiresAt).toLocaleString() : 'Never' }));
+            tr.appendChild(fsEl('td', { text: s.fileName, style: { fontWeight: '600' } }));
+            tr.appendChild(fsEl('td', { text: s.sharedByName || '-' }));
+
+            const permTd = document.createElement('td');
+            const badgeClass = s.permission === 'EDITOR' ? 'badge teal' : 'badge';
+            permTd.appendChild(fsEl('span', { className: badgeClass, text: s.permission }));
+            tr.appendChild(permTd);
+
+            tr.appendChild(fsEl('td', {
+                className: 'muted',
+                text: s.expiresAt ? new Date(s.expiresAt).toLocaleString() : 'Never'
+            }));
 
             const actionsTd = document.createElement('td');
-            actionsTd.appendChild(el('button', {
-                className: 'small', text: 'Download',
+            const dlBtn = fsEl('button', {
+                type: 'button',
+                className: 'small btn-download',
                 onClick: () => downloadShared(s.fileId, s.fileName)
-            }));
+            });
+            dlBtn.appendChild(fsIcon('download', 14));
+            dlBtn.appendChild(fsEl('span', { text: 'Download' }));
+            actionsTd.appendChild(dlBtn);
             tr.appendChild(actionsTd);
 
             tbody.appendChild(tr);
         });
         table.appendChild(tbody);
-        sharedContainer.appendChild(table);
+        scroll.appendChild(table);
+        sharedContainer.appendChild(scroll);
 
     } catch (err) {
-        clear(sharedContainer);
-        sharedContainer.appendChild(el('div', { className: 'empty-state', text: 'Error: ' + err.message }));
+        fsClear(sharedContainer);
+        sharedContainer.appendChild(fsEmptyState({
+            icon: 'warning',
+            title: 'Could not load shared files',
+            description: err.message
+        }));
     }
 }
 
 async function downloadShared(fileId, filename) {
-    // Reuses the normal authenticated file-download endpoint -- it already
-    // allows access if the file was actively shared with the caller.
-    const response = await authFetch('/api/files/' + fileId + '/download');
-    if (!response.ok) {
-        showToast('Download failed (the share may have expired or been revoked).', 'error');
-        return;
+    try {
+        const response = await authFetch('/api/files/' + fileId + '/download');
+        if (!response.ok) {
+            showToast('Download failed (the share may have expired or been revoked).', 'error');
+            return;
+        }
+        const blob = await response.blob();
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.click();
+        window.URL.revokeObjectURL(url);
+    } catch (_) {
+        showToast('Network error while downloading shared file.', 'error');
     }
-    const blob = await response.blob();
-    const url = window.URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.click();
-    window.URL.revokeObjectURL(url);
 }
 
 loadShared();

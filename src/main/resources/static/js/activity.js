@@ -7,43 +7,47 @@ const pageSize = 20;
 
 const listEl = document.getElementById('activity-list');
 const pageLabel = document.getElementById('page-label');
+const prevBtn = document.getElementById('prev-page');
+const nextBtn = document.getElementById('next-page');
 
-function clear(container) {
-    while (container.firstChild) container.removeChild(container.firstChild);
+function actionBadgeClass(action) {
+    if (!action) return 'tag';
+    if (action.includes('DELETE')) return 'badge danger';
+    if (action.includes('RESTORE')) return 'badge success';
+    if (action.includes('SHARE')) return 'badge teal';
+    return 'tag';
 }
 
 async function loadActivity() {
-    clear(listEl);
-    listEl.appendChild(document.createTextNode('Loading...'));
+    fsClear(listEl);
+    listEl.appendChild(fsEl('li', { text: 'Loading activity...' }));
 
     try {
         const response = await authFetch(`/api/activity?page=${currentPage}&size=${pageSize}`);
         const items = await response.json();
         if (!response.ok) throw new Error(items.message || 'Could not load activity');
 
-        clear(listEl);
+        fsClear(listEl);
         pageLabel.textContent = 'Page ' + (currentPage + 1);
+        prevBtn.disabled = currentPage === 0;
+        nextBtn.disabled = items.length < pageSize;
 
         if (items.length === 0) {
-            const li = document.createElement('li');
-            li.textContent = currentPage === 0 ? 'No activity yet.' : 'No more activity.';
-            listEl.appendChild(li);
+            listEl.appendChild(fsEl('li', {
+                className: 'muted',
+                text: currentPage === 0 ? 'No activity yet.' : 'No further activity entries.'
+            }));
             return;
         }
 
         items.forEach(a => {
             const li = document.createElement('li');
 
-            const left = document.createElement('span');
-            const tag = document.createElement('span');
-            tag.className = 'tag';
-            tag.textContent = a.action;
-            left.appendChild(tag);
+            const left = fsEl('span', { style: { display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px' } });
+            left.appendChild(fsEl('span', { className: actionBadgeClass(a.action), text: a.action }));
             left.appendChild(document.createTextNode(a.description));
 
-            const right = document.createElement('span');
-            right.className = 'muted';
-            right.textContent = new Date(a.createdAt).toLocaleString();
+            const right = fsEl('span', { className: 'muted', text: new Date(a.createdAt).toLocaleString() });
 
             li.appendChild(left);
             li.appendChild(right);
@@ -51,21 +55,19 @@ async function loadActivity() {
         });
 
     } catch (err) {
-        clear(listEl);
-        const li = document.createElement('li');
-        li.textContent = 'Error: ' + err.message;
-        listEl.appendChild(li);
+        fsClear(listEl);
+        listEl.appendChild(fsEl('li', { text: 'Error: ' + err.message }));
     }
 }
 
-document.getElementById('prev-page').addEventListener('click', () => {
+prevBtn.addEventListener('click', () => {
     if (currentPage > 0) {
         currentPage--;
         loadActivity();
     }
 });
 
-document.getElementById('next-page').addEventListener('click', () => {
+nextBtn.addEventListener('click', () => {
     currentPage++;
     loadActivity();
 });

@@ -4,67 +4,125 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>FileSphere - My Files</title>
+    <link rel="icon" href="favicon.ico" type="image/x-icon" />
     <link rel="stylesheet" href="css/style.css" />
     <link rel="stylesheet" href="css/app.css" />
-    <style>
-        .upload-box { background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.08); margin-bottom: 20px; }
-        .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; background: white; padding: 14px 20px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.08); margin-bottom: 20px; }
-        .toolbar input, .toolbar select { padding: 8px 10px; border: 1px solid #ccc; border-radius: 6px; font-size: 13px; }
-        .toolbar input[type="text"] { flex: 1; min-width: 160px; }
-        #breadcrumb { margin-bottom: 12px; font-size: 14px; color: #444; }
-        #breadcrumb a { color: #1e2a4a; cursor: pointer; text-decoration: underline; }
-        .folder-grid { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
-        .folder-card { background: white; padding: 14px 18px; border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,0.06); cursor: pointer; display:flex; align-items:center; gap:8px; font-size:14px; }
-        .folder-card:hover { background: #f0f2f8; }
-        table { width: 100%; border-collapse: collapse; background: white; border-radius: 10px; overflow: hidden; box-shadow: 0 2px 10px rgba(0,0,0,0.08); }
-        th, td { text-align: left; padding: 12px 16px; border-bottom: 1px solid #eee; font-size: 14px; }
-        th { background: #f4f6fb; }
-        button.small { padding: 6px 10px; font-size: 12px; margin-right: 4px; border-radius: 5px; border: none; cursor: pointer; }
-        .btn-download { background: #1e2a4a; color: white; }
-        .btn-delete { background: #c0392b; color: white; }
-        .btn-move { background: #888; color: white; }
-        .empty-state { text-align: center; color: #888; padding: 30px; }
-        #new-folder-btn { background:#eee; border:1px solid #ccc; padding:8px 14px; border-radius:6px; cursor:pointer; font-size:13px; }
-    </style>
 </head>
 <body>
     <div class="app-layout">
         <div id="sidebar" class="sidebar"></div>
-        <div class="page-content" style="max-width:1000px;">
-            <div class="upload-box">
-                <h2>Upload a file</h2>
-                <p style="color:#666; font-size:13px; margin:6px 0 12px;">Uploads into whichever folder you're currently viewing.</p>
-                <input type="file" id="file-input" />
-                <button id="upload-btn" class="btn-primary" style="width:auto; padding:10px 20px; margin-top:10px;">Upload</button>
-                <div id="upload-message" style="margin-top:10px; font-size:14px;"></div>
+        <main class="main-column">
+            <div class="page-content">
+                <div class="page-header">
+                    <div>
+                        <h1>My Files</h1>
+                        <p class="page-subtitle">Upload, organize, share, and manage file versions in your encrypted drive.</p>
+                    </div>
+                </div>
+
+                <section class="upload-box" aria-label="Upload workspace">
+                    <div class="upload-header">
+                        <h2>Upload a file</h2>
+                        <span class="upload-formats">Supported types: pdf, doc, docx, txt, jpg, jpeg, png, zip</span>
+                    </div>
+
+                    <div class="drop-zone" id="drop-zone">
+                        <input type="file" id="file-input" class="sr-only" />
+                        <div class="drop-zone-left">
+                            <span class="drop-zone-icon" aria-hidden="true">
+                                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8">
+                                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                    <polyline points="17 8 12 3 7 8" />
+                                    <line x1="12" y1="3" x2="12" y2="15" />
+                                </svg>
+                            </span>
+                            <div>
+                                <div class="drop-zone-title">Drag and drop a file here, or browse from your computer</div>
+                                <div class="drop-zone-sub">Uploads into the folder currently open below</div>
+                            </div>
+                        </div>
+
+                        <div class="drop-zone-actions">
+                            <button type="button" id="browse-files-btn" class="btn-secondary">Browse files</button>
+                            <button type="button" id="upload-btn" class="btn-primary">Upload</button>
+                        </div>
+                    </div>
+
+                    <div id="selected-file-bar" class="selected-file-bar hidden">
+                        <div class="selected-file-info">
+                            <span class="badge teal">Selected</span>
+                            <span id="selected-file-name" class="selected-file-name"></span>
+                            <span id="selected-file-size" class="selected-file-size"></span>
+                        </div>
+                        <button type="button" id="clear-file-btn" class="small">Clear</button>
+                    </div>
+
+                    <div id="upload-progress-wrap" class="upload-progress-wrap hidden">
+                        <div class="upload-progress-meta">
+                            <span id="upload-progress-label">Uploading...</span>
+                            <span id="upload-progress-pct">0%</span>
+                        </div>
+                        <div class="bar-outer"><div class="bar-inner" id="upload-progress-bar"></div></div>
+                    </div>
+
+                    <div id="upload-message" class="upload-feedback" role="status"></div>
+                </section>
+
+                <div class="toolbar">
+                    <div class="search-wrap">
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                            <circle cx="11" cy="11" r="8" />
+                            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                        </svg>
+                        <input type="text" id="search-input" placeholder="Search files by name..." aria-label="Search files by name" />
+                    </div>
+                    <select id="type-filter" aria-label="Filter by file type">
+                        <option value="">All types</option>
+                        <option value="documents">Documents</option>
+                        <option value="images">Images</option>
+                        <option value="archives">Archives</option>
+                    </select>
+                    <select id="sort-by" aria-label="Sort files by">
+                        <option value="date">Sort: Date</option>
+                        <option value="name">Sort: Name</option>
+                        <option value="size">Sort: Size</option>
+                    </select>
+                    <select id="sort-dir" aria-label="Sort direction">
+                        <option value="desc">Descending</option>
+                        <option value="asc">Ascending</option>
+                    </select>
+                    <div class="view-toggle" role="group" aria-label="Display layout">
+                        <button type="button" id="view-list-btn" class="view-btn active" title="List view" aria-label="List view">
+                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                                <line x1="8" y1="6" x2="21" y2="6" />
+                                <line x1="8" y1="12" x2="21" y2="12" />
+                                <line x1="8" y1="18" x2="21" y2="18" />
+                                <circle cx="4" cy="6" r="1" />
+                                <circle cx="4" cy="12" r="1" />
+                                <circle cx="4" cy="18" r="1" />
+                            </svg>
+                        </button>
+                        <button type="button" id="view-grid-btn" class="view-btn" title="Grid view" aria-label="Grid view">
+                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                                <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                                <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                                <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                                <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                            </svg>
+                        </button>
+                    </div>
+                    <button type="button" id="new-folder-btn" class="btn-secondary">+ New Folder</button>
+                </div>
+
+                <nav id="breadcrumb" class="breadcrumb-bar" aria-label="Folder breadcrumbs"></nav>
+
+                <div id="folders-heading" class="section-label hidden">Folders</div>
+                <div id="folders-container" class="folder-grid"></div>
+
+                <div class="section-label">Files</div>
+                <div id="files-container"></div>
             </div>
-
-            <div class="toolbar">
-                <input type="text" id="search-input" placeholder="Search files by name..." />
-                <select id="type-filter">
-                    <option value="">All types</option>
-                    <option value="documents">Documents</option>
-                    <option value="images">Images</option>
-                    <option value="archives">Archives</option>
-                </select>
-                <select id="sort-by">
-                    <option value="date">Sort: Date</option>
-                    <option value="name">Sort: Name</option>
-                    <option value="size">Sort: Size</option>
-                </select>
-                <select id="sort-dir">
-                    <option value="desc">Descending</option>
-                    <option value="asc">Ascending</option>
-                </select>
-                <button id="new-folder-btn">+ New Folder</button>
-            </div>
-
-            <div id="breadcrumb"></div>
-            <div id="folders-container" class="folder-grid"></div>
-
-            <h2>Files</h2>
-            <div id="files-container"></div>
-        </div>
+        </main>
     </div>
 
     <script src="js/auth.js"></script>

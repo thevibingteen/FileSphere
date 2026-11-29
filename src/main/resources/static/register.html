@@ -4,54 +4,132 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>FileSphere - Register</title>
+    <link rel="icon" href="favicon.ico" type="image/x-icon" />
     <link rel="stylesheet" href="css/style.css" />
     <link rel="stylesheet" href="css/auth.css" />
 </head>
 <body>
 
-    <header class="navbar">
-        <div class="logo">☁️ FileSphere</div>
-    </header>
-
-    <div class="auth-container">
-        <h1>Create your account</h1>
-
-        <div id="message" class="message-box"></div>
-
-        <form id="register-form">
-            <div class="form-group">
-                <label for="name">Full name</label>
-                <input type="text" id="name" required />
+    <div class="auth-shell">
+        <aside class="auth-visual">
+            <div class="auth-brand-row">
+                <a href="index.html" class="logo">
+                    <span class="logo-mark">
+                        <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+                            <defs>
+                                <linearGradient id="fsAuthRegGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                                    <stop offset="0%" stop-color="#647CFF" />
+                                    <stop offset="100%" stop-color="#43C9D5" />
+                                </linearGradient>
+                            </defs>
+                            <path d="M6.5 18.5h11a4 4 0 0 0 .6-7.95A5.5 5.5 0 0 0 7.4 9.1 4.2 4.2 0 0 0 6.5 18.5Z" fill="url(#fsAuthRegGrad)" />
+                        </svg>
+                    </span>
+                    <span>FileSphere</span>
+                </a>
+                <a href="index.html" class="btn-ghost">Home</a>
             </div>
-            <div class="form-group">
-                <label for="email">Email</label>
-                <input type="email" id="email" required />
-            </div>
-            <div class="form-group">
-                <label for="password">Password (min 8 characters)</label>
-                <input type="password" id="password" minlength="8" required />
-            </div>
-            <button type="submit" class="btn-primary">Register</button>
-        </form>
 
-        <div class="auth-switch">
-            Already have an account? <a href="login.html">Log in</a>
-        </div>
+            <div class="auth-illustration-wrap">
+                <h2>Create your private drive</h2>
+                <p>Set up an account to organize folders, track version history, and share files securely with your team.</p>
+
+                <svg class="auth-graphic" viewBox="0 0 380 220" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                    <defs>
+                        <linearGradient id="regCardGrad" x1="80" y1="30" x2="300" y2="190" gradientUnits="userSpaceOnUse">
+                            <stop offset="0%" stop-color="#647CFF" />
+                            <stop offset="100%" stop-color="#43C9D5" />
+                        </linearGradient>
+                    </defs>
+                    <rect x="20" y="20" width="340" height="180" rx="14" fill="#0B1020" stroke="rgba(154,168,199,0.16)" />
+                    <rect x="52" y="46" width="124" height="128" rx="12" fill="#131E36" stroke="rgba(100,124,255,0.32)" />
+                    <circle cx="114" cy="90" r="22" fill="url(#regCardGrad)" fill-opacity="0.25" stroke="url(#regCardGrad)" stroke-width="2" />
+                    <path d="M104 90l7 7 13-14" stroke="#F4F7FF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+                    <rect x="74" y="130" width="80" height="8" rx="4" fill="#647CFF" fill-opacity="0.6" />
+                    <rect x="84" y="146" width="60" height="6" rx="3" fill="rgba(154,168,199,0.28)" />
+
+                    <rect x="196" y="46" width="132" height="56" rx="10" fill="#131E36" stroke="rgba(154,168,199,0.16)" />
+                    <rect x="212" y="64" width="64" height="8" rx="4" fill="#43C9D5" fill-opacity="0.7" />
+                    <rect x="212" y="80" width="96" height="6" rx="3" fill="rgba(154,168,199,0.25)" />
+
+                    <rect x="196" y="118" width="132" height="56" rx="10" fill="#131E36" stroke="rgba(154,168,199,0.16)" />
+                    <rect x="212" y="136" width="76" height="8" rx="4" fill="#34D399" fill-opacity="0.7" />
+                    <rect x="212" y="152" width="88" height="6" rx="3" fill="rgba(154,168,199,0.25)" />
+                </svg>
+            </div>
+
+            <div class="auth-trust-list">
+                <div class="auth-trust-item"><span class="auth-trust-dot"></span><span>10 GB default storage quota included</span></div>
+                <div class="auth-trust-item"><span class="auth-trust-dot"></span><span>Version restoration &amp; SHA-256 deduplication</span></div>
+                <div class="auth-trust-item"><span class="auth-trust-dot"></span><span>BCrypt hashed account credentials</span></div>
+            </div>
+        </aside>
+
+        <main class="auth-panel">
+            <div class="auth-mobile-header">
+                <a href="index.html" class="logo"><span>FileSphere</span></a>
+                <a href="login.html" class="btn-ghost">Log in</a>
+            </div>
+
+            <div class="auth-container">
+                <a href="index.html" class="auth-back-link">&larr; Back to FileSphere</a>
+                <h1>Create your account</h1>
+                <p class="auth-subcopy">Start organizing and sharing files in FileSphere.</p>
+
+                <div id="message" class="message-box" role="alert"></div>
+
+                <form id="register-form">
+                    <div class="form-group">
+                        <label for="name">Full name</label>
+                        <input type="text" id="name" autocomplete="name" placeholder="Alex Rivera" required />
+                    </div>
+                    <div class="form-group">
+                        <label for="email">Email</label>
+                        <input type="email" id="email" autocomplete="email" placeholder="alex@example.com" required />
+                    </div>
+                    <div class="form-group">
+                        <label for="password">Password (min 8 characters)</label>
+                        <div class="password-field">
+                            <input type="password" id="password" autocomplete="new-password" minlength="8" placeholder="At least 8 characters" required />
+                            <button type="button" class="password-toggle" data-target="password" aria-label="Show password"></button>
+                        </div>
+                    </div>
+                    <button type="submit" class="btn-primary">Register</button>
+                </form>
+
+                <div class="auth-switch">
+                    Already have an account? <a href="login.html">Log in</a>
+                </div>
+            </div>
+        </main>
     </div>
 
     <script src="js/auth.js"></script>
     <script>
+        initPasswordToggles();
+
         const form = document.getElementById('register-form');
         const messageBox = document.getElementById('message');
+        const submitBtn = form.querySelector('button[type="submit"]');
 
         form.addEventListener('submit', async (e) => {
             e.preventDefault();
             messageBox.className = 'message-box';
             messageBox.textContent = '';
 
-            const name = document.getElementById('name').value;
-            const email = document.getElementById('email').value;
+            const name = document.getElementById('name').value.trim();
+            const email = document.getElementById('email').value.trim();
             const password = document.getElementById('password').value;
+
+            if (!name || !email || password.length < 8) {
+                messageBox.className = 'message-box error';
+                messageBox.textContent = 'Enter your name, a valid email, and a password of at least 8 characters.';
+                return;
+            }
+
+            submitBtn.disabled = true;
+            const origText = submitBtn.textContent;
+            submitBtn.textContent = 'Creating account...';
 
             try {
                 const response = await fetch('/api/auth/register', {
@@ -68,11 +146,15 @@
                 saveSession(data);
                 messageBox.className = 'message-box success';
                 messageBox.textContent = 'Account created! Redirecting...';
-                setTimeout(() => { window.location.href = 'dashboard.html'; }, 800);
+                setTimeout(() => { window.location.href = 'dashboard.html'; }, 600);
 
             } catch (err) {
                 messageBox.className = 'message-box error';
-                messageBox.textContent = err.message;
+                messageBox.textContent = err.message === 'Failed to fetch'
+                    ? 'Cannot reach the FileSphere backend server.'
+                    : err.message;
+                submitBtn.disabled = false;
+                submitBtn.textContent = origText;
             }
         });
     </script>

@@ -3,78 +3,286 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>FileSphere</title>
+    <title>FileSphere — Cloud File Workspace</title>
+    <link rel="icon" href="favicon.ico" type="image/x-icon" />
     <link rel="stylesheet" href="css/style.css" />
 </head>
 <body>
 
-    <header class="navbar">
-        <div class="logo">☁️ FileSphere</div>
-        <div id="nav-auth"></div>
+    <header class="site-navbar">
+        <div class="navbar-inner">
+            <a href="index.html" class="logo">
+                <span class="logo-mark">
+                    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+                        <defs>
+                            <linearGradient id="fsNavGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                                <stop offset="0%" stop-color="#647CFF" />
+                                <stop offset="100%" stop-color="#43C9D5" />
+                            </linearGradient>
+                        </defs>
+                        <path d="M6.5 18.5h11a4 4 0 0 0 .6-7.95A5.5 5.5 0 0 0 7.4 9.1 4.2 4.2 0 0 0 6.5 18.5Z" fill="url(#fsNavGrad)" />
+                    </svg>
+                </span>
+                <span>FileSphere</span>
+            </a>
+
+            <nav class="nav-links" aria-label="Primary navigation">
+                <a href="#features">Highlights</a>
+                <a href="#how-it-works">How it works</a>
+            </nav>
+
+            <div id="nav-auth"></div>
+        </div>
     </header>
 
-    <main class="container">
-        <h1>Welcome to FileSphere</h1>
-        <p>This is Phase 3: authentication is now working. File upload and
-           management will be added in later phases.</p>
+    <main class="landing-main">
+        <section class="hero-section">
+            <div>
+                <div class="hero-badge">
+                    <span class="hero-dot"></span>
+                    <span>Encrypted Cloud Workspace</span>
+                </div>
+                <h1 class="hero-title">Your Files. Your Space. Your Control.</h1>
+                <p class="hero-subtitle">
+                    Manage, organize and share your files with a modern cloud workspace designed for simple and secure file access.
+                </p>
 
-        <div class="status-card">
-            <h2>Backend connection status</h2>
-            <p id="status-text">Checking...</p>
-        </div>
+                <div class="hero-actions" id="hero-cta-row">
+                    <a href="register.html" class="btn-primary">Get Started</a>
+                    <a href="login.html" class="btn-secondary">Sign In</a>
+                </div>
 
-        <div class="status-card" style="margin-top:20px;">
-            <h2>Protected endpoint test</h2>
-            <p>This calls <code>GET /api/auth/me</code> using your saved JWT.</p>
-            <button id="test-me-btn" class="btn-primary" style="width:auto; padding:10px 20px;">Call /api/auth/me</button>
-            <pre id="me-result" style="margin-top:12px; text-align:left; background:#f4f6fb; padding:12px; border-radius:6px;"></pre>
-        </div>
+                <div class="hero-meta">
+                    <div class="health-chip" id="status-text">Checking server status...</div>
+                    <span class="hero-meta-item">AES-256-GCM at-rest encryption</span>
+                    <span class="hero-meta-item">SHA-256 deduplication</span>
+                </div>
+            </div>
+
+            <div class="hero-visual" aria-label="FileSphere workspace preview illustration">
+                <svg class="hero-visual-svg" viewBox="0 0 520 350" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Cloud workspace illustration">
+                    <defs>
+                        <linearGradient id="heroCardGrad" x1="0" y1="0" x2="520" y2="350" gradientUnits="userSpaceOnUse">
+                            <stop offset="0%" stop-color="#172340" />
+                            <stop offset="100%" stop-color="#0E1529" />
+                        </linearGradient>
+                        <linearGradient id="cloudGrad" x1="175" y1="70" x2="345" y2="210" gradientUnits="userSpaceOnUse">
+                            <stop offset="0%" stop-color="#647CFF" />
+                            <stop offset="100%" stop-color="#43C9D5" />
+                        </linearGradient>
+                    </defs>
+                    <rect x="14" y="14" width="492" height="322" rx="18" fill="url(#heroCardGrad)" stroke="rgba(154,168,199,0.18)" />
+                    <circle cx="42" cy="38" r="5" fill="#F87171" fill-opacity="0.7" />
+                    <circle cx="60" cy="38" r="5" fill="#FBBF24" fill-opacity="0.7" />
+                    <circle cx="78" cy="38" r="5" fill="#34D399" fill-opacity="0.7" />
+                    <line x1="14" y1="58" x2="506" y2="58" stroke="rgba(154,168,199,0.12)" />
+
+                    <rect x="34" y="78" width="96" height="236" rx="10" fill="rgba(11,16,32,0.55)" stroke="rgba(154,168,199,0.1)" />
+                    <rect x="46" y="96" width="72" height="10" rx="5" fill="#647CFF" fill-opacity="0.55" />
+                    <rect x="46" y="122" width="60" height="8" rx="4" fill="rgba(154,168,199,0.22)" />
+                    <rect x="46" y="142" width="66" height="8" rx="4" fill="rgba(154,168,199,0.18)" />
+                    <rect x="46" y="162" width="54" height="8" rx="4" fill="rgba(154,168,199,0.18)" />
+                    <rect x="46" y="182" width="62" height="8" rx="4" fill="rgba(154,168,199,0.18)" />
+
+                    <circle cx="290" cy="166" r="88" fill="#647CFF" fill-opacity="0.08" />
+                    <path d="M226 196h124a30 30 0 0 0 4.5-59.65A42 42 0 0 0 232 126.5 32 32 0 0 0 226 196Z" fill="url(#cloudGrad)" fill-opacity="0.22" stroke="url(#cloudGrad)" stroke-width="2.5" />
+                    <path d="M272 162v20m0-20-10 10m10-10 10 10" stroke="#F4F7FF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+
+                    <rect x="150" y="232" width="112" height="62" rx="10" fill="#131E36" stroke="rgba(100,124,255,0.28)" />
+                    <rect x="164" y="248" width="44" height="8" rx="4" fill="#647CFF" />
+                    <rect x="164" y="264" width="76" height="6" rx="3" fill="rgba(154,168,199,0.26)" />
+                    <rect x="164" y="276" width="52" height="6" rx="3" fill="rgba(154,168,199,0.18)" />
+
+                    <rect x="276" y="232" width="112" height="62" rx="10" fill="#131E36" stroke="rgba(67,201,213,0.28)" />
+                    <rect x="290" y="248" width="44" height="8" rx="4" fill="#43C9D5" />
+                    <rect x="290" y="264" width="76" height="6" rx="3" fill="rgba(154,168,199,0.26)" />
+                    <rect x="290" y="276" width="52" height="6" rx="3" fill="rgba(154,168,199,0.18)" />
+
+                    <rect x="402" y="232" width="84" height="62" rx="10" fill="#131E36" stroke="rgba(154,168,199,0.18)" />
+                    <rect x="414" y="248" width="38" height="8" rx="4" fill="#34D399" />
+                    <rect x="414" y="264" width="58" height="6" rx="3" fill="rgba(154,168,199,0.22)" />
+                </svg>
+
+                <div class="floating-card floating-card-top">
+                    <span class="fc-badge indigo">PDF</span>
+                    <div>
+                        <strong>Architecture-Brief.pdf</strong>
+                        <span>Version 3 • Encrypted • 2.4 MB</span>
+                    </div>
+                </div>
+
+                <div class="floating-card floating-card-bottom">
+                    <span class="fc-badge teal">LINK</span>
+                    <div>
+                        <strong>Design-Handoff.zip</strong>
+                        <span>Revocable share • 7d expiry</span>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section class="section-block" id="features">
+            <div class="section-header">
+                <div class="section-kicker">Built for everyday reliability</div>
+                <h2>Clean cloud storage without clutter</h2>
+                <p>Focused capabilities designed around private storage, full file lifecycle control, and clear access boundaries.</p>
+            </div>
+
+            <div class="feature-grid">
+                <article class="feature-card">
+                    <div class="feature-icon">
+                        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                            <rect x="3" y="11" width="18" height="10" rx="2" />
+                            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                        </svg>
+                    </div>
+                    <h3>Encrypted Storage</h3>
+                    <p>Uploaded files are encrypted at rest with AES-256-GCM before being persisted to configured storage.</p>
+                </article>
+
+                <article class="feature-card">
+                    <div class="feature-icon">
+                        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                            <polyline points="1 4 1 10 7 10" />
+                            <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
+                        </svg>
+                    </div>
+                    <h3>Version History</h3>
+                    <p>Track file updates with preserved content types, SHA-256 checksums, and one-click restoration.</p>
+                </article>
+
+                <article class="feature-card">
+                    <div class="feature-icon">
+                        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                            <path d="M10 13a5 5 0 0 0 7.54.54l2.92-2.92a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                            <path d="M14 11a5 5 0 0 0-7.54-.54l-2.92 2.92a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                        </svg>
+                    </div>
+                    <h3>Scoped Sharing</h3>
+                    <p>Grant Viewer or Editor permissions to registered users, or generate revocable time-limited download links.</p>
+                </article>
+
+                <article class="feature-card">
+                    <div class="feature-icon">
+                        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                            <path d="M3 7a2 2 0 0 1 2-2h4.2l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+                        </svg>
+                    </div>
+                    <h3>Folders &amp; Trash</h3>
+                    <p>Organize nested folders, filter and sort instantly, monitor storage quota, and recover trashed files safely.</p>
+                </article>
+            </div>
+        </section>
+
+        <section class="section-block" id="how-it-works">
+            <div class="section-header">
+                <div class="section-kicker">Workflow</div>
+                <h2>How FileSphere works</h2>
+                <p>Get into your drive in under a minute with stateless JWT sessions and an intuitive file manager.</p>
+            </div>
+
+            <div class="steps-grid">
+                <div class="step-card">
+                    <span class="step-num">1</span>
+                    <h3>Create your workspace</h3>
+                    <p>Sign up with your email and receive your personal 10 GB quota with full activity tracking enabled.</p>
+                </div>
+                <div class="step-card">
+                    <span class="step-num">2</span>
+                    <h3>Upload &amp; organize</h3>
+                    <p>Drag and drop supported files into folders, search by name, sort metadata, and maintain clean versions.</p>
+                </div>
+                <div class="step-card">
+                    <span class="step-num">3</span>
+                    <h3>Share &amp; stay in control</h3>
+                    <p>Invite collaborators as Viewer or Editor, issue expiring links, and revoke access or restore deleted files anytime.</p>
+                </div>
+            </div>
+        </section>
     </main>
+
+    <footer class="site-footer">
+        <div class="footer-inner">
+            <div class="logo" style="font-size:15px;">
+                <span>FileSphere</span>
+                <span style="color:var(--text-soft); font-weight:400;">— Cloud File Workspace</span>
+            </div>
+            <div class="footer-links">
+                <a href="login.html">Sign In</a>
+                <a href="register.html">Get Started</a>
+                <a href="dashboard.html">Dashboard</a>
+                <a href="files.html">My Files</a>
+            </div>
+        </div>
+    </footer>
 
     <script src="js/auth.js"></script>
     <script src="js/main.js"></script>
     <script>
-        const navAuth = document.getElementById('nav-auth');
-        const user = getCurrentUser();
-        if (user) {
-            navAuth.innerHTML = '';
-            const dashLink = document.createElement('a');
-            dashLink.href = 'dashboard.html';
-            dashLink.style.color = 'white';
-            dashLink.style.marginRight = '16px';
-            dashLink.textContent = 'Dashboard';
-            navAuth.appendChild(dashLink);
-            const filesLink = document.createElement('a');
-            filesLink.href = 'files.html';
-            filesLink.style.color = 'white';
-            filesLink.style.marginRight = '16px';
-            filesLink.textContent = 'My Files';
-            navAuth.appendChild(filesLink);
-            navAuth.appendChild(document.createTextNode('Hi, ' + user.name + '\u00A0\u00A0'));
-            const logoutBtn = document.createElement('button');
-            logoutBtn.id = 'logout-btn';
-            logoutBtn.style.cursor = 'pointer';
-            logoutBtn.textContent = 'Logout';
-            navAuth.appendChild(logoutBtn);
-            document.getElementById('logout-btn').addEventListener('click', async () => {
-                await authFetch('/api/auth/logout', { method: 'POST' });
-                clearSession();
-                window.location.reload();
-            });
-        } else {
-            navAuth.innerHTML = '<a href="login.html" style="color:white; margin-right:12px;">Login</a><a href="register.html" style="color:white;">Register</a>';
-        }
+        (function renderHomeNav() {
+            const navAuth = document.getElementById('nav-auth');
+            const heroCtaRow = document.getElementById('hero-cta-row');
+            const user = getCurrentUser();
 
-        document.getElementById('test-me-btn').addEventListener('click', async () => {
-            const resultEl = document.getElementById('me-result');
-            try {
-                const response = await authFetch('/api/auth/me');
-                const data = await response.json();
-                resultEl.textContent = JSON.stringify(data, null, 2);
-            } catch (err) {
-                resultEl.textContent = 'Error: ' + err.message;
+            while (navAuth.firstChild) navAuth.removeChild(navAuth.firstChild);
+
+            if (user && isLoggedIn()) {
+                const dashLink = document.createElement('a');
+                dashLink.href = 'dashboard.html';
+                dashLink.className = 'btn-secondary';
+                dashLink.textContent = 'Dashboard';
+
+                const filesLink = document.createElement('a');
+                filesLink.href = 'files.html';
+                filesLink.className = 'btn-primary';
+                filesLink.textContent = 'My Files';
+
+                const badge = document.createElement('span');
+                badge.className = 'nav-user-pill';
+                badge.textContent = user.name;
+
+                const logoutBtn = document.createElement('button');
+                logoutBtn.type = 'button';
+                logoutBtn.id = 'logout-btn';
+                logoutBtn.className = 'btn-ghost';
+                logoutBtn.textContent = 'Logout';
+                logoutBtn.addEventListener('click', async () => {
+                    try {
+                        await authFetch('/api/auth/logout', { method: 'POST' });
+                    } finally {
+                        clearSession();
+                        window.location.reload();
+                    }
+                });
+
+                navAuth.append(badge, dashLink, filesLink, logoutBtn);
+
+                if (heroCtaRow) {
+                    while (heroCtaRow.firstChild) heroCtaRow.removeChild(heroCtaRow.firstChild);
+                    const openApp = document.createElement('a');
+                    openApp.href = 'files.html';
+                    openApp.className = 'btn-primary';
+                    openApp.textContent = 'Open My Files';
+                    const openDash = document.createElement('a');
+                    openDash.href = 'dashboard.html';
+                    openDash.className = 'btn-secondary';
+                    openDash.textContent = 'View Dashboard';
+                    heroCtaRow.append(openApp, openDash);
+                }
+            } else {
+                const signIn = document.createElement('a');
+                signIn.href = 'login.html';
+                signIn.className = 'btn-ghost';
+                signIn.textContent = 'Sign In';
+
+                const getStarted = document.createElement('a');
+                getStarted.href = 'register.html';
+                getStarted.className = 'btn-primary';
+                getStarted.textContent = 'Get Started';
+
+                navAuth.append(signIn, getStarted);
             }
-        });
+        })();
     </script>
 </body>
 </html>

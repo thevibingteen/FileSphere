@@ -4,85 +4,110 @@ if (!isLoggedIn()) {
 
 const trashContainer = document.getElementById('trash-container');
 
-function formatSize(bytes) {
-    if (bytes < 1024) return bytes + ' B';
-    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-    return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
-}
-
-function el(tag, opts = {}) {
-    const node = document.createElement(tag);
-    if (opts.text !== undefined) node.textContent = opts.text;
-    if (opts.className) node.className = opts.className;
-    if (opts.onClick) node.addEventListener('click', opts.onClick);
-    return node;
-}
-
-function clear(container) {
-    while (container.firstChild) container.removeChild(container.firstChild);
-}
-
 async function loadTrash() {
-    clear(trashContainer);
-    trashContainer.appendChild(document.createTextNode('Loading...'));
+    fsClear(trashContainer);
+    trashContainer.appendChild(fsEl('div', { className: 'card', text: 'Loading Trash...' }));
 
     try {
         const response = await authFetch('/api/files/trash');
         const files = await response.json();
         if (!response.ok) throw new Error(files.message || 'Could not load Trash');
 
-        clear(trashContainer);
+        fsClear(trashContainer);
 
         if (files.length === 0) {
-            trashContainer.appendChild(el('div', { className: 'empty-state', text: 'Trash is empty.' }));
+            trashContainer.appendChild(fsEmptyState({
+                icon: 'trash',
+                title: 'Trash is empty',
+                description: 'Deleted files remain recoverable here until you restore them or permanently delete them to reclaim storage quota.'
+            }));
             return;
         }
 
+        const scroll = fsEl('div', { className: 'table-scroll' });
         const table = document.createElement('table');
         const thead = document.createElement('thead');
         const headRow = document.createElement('tr');
-        ['Name', 'Size', 'Deleted', 'Actions'].forEach(h => headRow.appendChild(el('th', { text: h })));
+        ['Name', 'Size', 'Deleted', 'Actions'].forEach(h => headRow.appendChild(fsEl('th', { text: h })));
         thead.appendChild(headRow);
         table.appendChild(thead);
 
         const tbody = document.createElement('tbody');
         files.forEach(f => {
             const tr = document.createElement('tr');
-            tr.appendChild(el('td', { text: f.originalName }));
-            tr.appendChild(el('td', { text: formatSize(f.size) }));
-            tr.appendChild(el('td', { text: new Date(f.deletedAt).toLocaleString() }));
+            tr.appendChild(fsEl('td', { text: f.originalName, style: { fontWeight: '600' } }));
+            tr.appendChild(fsEl('td', { text: fsFormatSize(f.size) }));
+            tr.appendChild(fsEl('td', { className: 'muted', text: new Date(f.deletedAt).toLocaleString() }));
 
             const actionsTd = document.createElement('td');
-            actionsTd.appendChild(el('button', { className: 'small btn-restore', text: 'Restore', onClick: () => restoreFile(f.id) }));
-            actionsTd.appendChild(el('button', { className: 'small btn-perm-delete', text: 'Delete Forever', onClick: () => permanentDelete(f.id) }));
+            const actionsWrap = fsEl('div', { className: 'row-actions' });
+            actionsWrap.appendChild(fsEl('button', {
+                type: 'button',
+                className: 'small btn-restore',
+                text: 'Restore',
+                onClick: () => restoreFile(f.id)
+            }));
+            actionsWrap.appendChild(fsEl('button', {
+                type: 'button',
+                className: 'small btn-perm-delete',
+                text: 'Delete Forever',
+                onClick: () => permanentDelete(f.id, f.originalName)
+            }));
+            actionsTd.appendChild(actionsWrap);
             tr.appendChild(actionsTd);
 
             tbody.appendChild(tr);
         });
         table.appendChild(tbody);
-        trashContainer.appendChild(table);
+        scroll.appendChild(table);
+        trashContainer.appendChild(scroll);
 
     } catch (err) {
-        clear(trashContainer);
-        trashContainer.appendChild(el('div', { className: 'empty-state', text: 'Error: ' + err.message }));
+        fsClear(trashContainer);
+        trashContainer.appendChild(fsEmptyState({
+            icon: 'warning',
+            title: 'Could not load Trash',
+            description: err.message
+        }));
     }
 }
 
 async function restoreFile(id) {
-    const response = await authFetch('/api/files/' + id + '/restore', { method: 'POST' });
-    const data = await response.json();
-    if (!response.ok) { showToast(data.message || 'Restore failed', 'error'); return; }
-    showToast('File restored.', 'success');
-    loadTrash();
+    try {
+        const response = await authFetch('/api/files/' + id + '/restore', { method: 'POST' });
+        const data = await response.json();
+        if (!response.ok) { showToast(data.message || 'Restore failed', 'error'); return; }
+        showToast('File restored to your workspace.', 'success');
+        loadTrash();
+    } catch (_) {
+        showToast('Network error while restoring file.', 'error');
+    }
 }
 
-async function permanentDelete(id) {
-    if (!confirm('Permanently delete this file? This CANNOT be undone.')) return;
-    const response = await authFetch('/api/files/' + id + '/permanent', { method: 'DELETE' });
-    const data = await response.json();
-    if (!response.ok) { showToast(data.message || 'Delete failed', 'error'); return; }
-    showToast('File permanently deleted.', 'success');
-    loadTrash();
+function permanentDelete(id, name) {
+    fsOpenModal({
+        title: 'Delete Forever',
+        confirmText: 'Delete Forever',
+        confirmClass: 'small btn-perm-delete',
+        buildBody: (body) => {
+            body.appendChild(fsEl('p', {
+                text: 'Permanently delete "' + (name || 'this file') + '" and all historical versions? This cannot be undone and immediately frees retained quota.'
+            }));
+        },
+        onConfirm: async () => {
+            try {
+                const response = await authFetch('/api/files/' + id + '/permanent', { method: 'DELETE' });
+                const data = await response.json();
+                if (!response.ok) { showToast(data.message || 'Permanent delete failed', 'error'); return false; }
+                showToast('File permanently deleted.', 'success');
+                loadTrash();
+                return true;
+            } catch (_) {
+                showToast('Network error while deleting file permanently.', 'error');
+                return false;
+            }
+        }
+    });
 }
 
 loadTrash();
