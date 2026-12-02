@@ -1,162 +1,99 @@
-# FileSphere — Project Report
+# FileSphere — Project Report Summary
+
+* **Project Title:** FileSphere: Secure Cloud File Management with Behaviour-Based Ransomware Detection and Verified Disaster Recovery
+* **Institution:** GLA University, Mathura — Department of Computer Engineering & Applications
+* **Project Type:** B.Tech CSE Final-Year Major Project · **Group:** G331
+* **Supervisor:** Ms. Surbhi Agarwal
+* **Team Members:** Vansh Gupta · Suraj Singh · Saumitra Misra · Indrajeet Yadav · Utkarsh Singh
+* **Repository:** https://github.com/thevibingteen/FileSphere
+
+---
 
 ## 1. Abstract
-FileSphere is a secure web-based cloud file storage and management system. Users register, log in, and upload files that are stored
-in a private Amazon S3 bucket while MySQL keeps their metadata. Features include folders, search, trash/restore, file versioning,
-SHA-256 duplicate detection, user-to-user sharing, time-limited revocable links using S3 presigned URLs, a storage dashboard and an
-activity log. The backend is Java Spring Boot with JWT security; the system follows least-privilege IAM, encrypted storage and
-server-side authorization, and is covered by automated unit, integration and security tests.
+**FileSphere** is a full-stack secure cloud file management platform built with **Java 17, Spring Boot 3.3.4, Spring Security (JWT), MySQL 8, AWS SDK v2 for Amazon S3, and an AES-256-GCM encrypted local storage provider**. The platform separates encrypted binary storage (AWS S3 or encrypted local disk) from relational metadata in MySQL across 15 database tables, supporting hierarchical folders, multi-GB resumable multipart uploads (browser-direct presigned S3 PUTs and backend server chunks up to 5 GB), SHA-256 deduplication, version history, granular user/link sharing, real-time **behaviour-based ransomware detection**, automated service-layer **Automatic Protective Mode (`HTTP 423 Locked`)**, and **SHA-256 Verified Disaster Recovery** with object-identity-pinned downloads (`TOCTOU` protection). The backend and dark AWS-inspired enterprise console are verified by **210 automated unit, integration, security, and restart-persistence tests** across 28 test classes.
 
-## 2. Problem statement
-Files kept on one laptop or pen drive are easily lost, hard to share safely, and e-mail attachments have size limits and no history.
-Public cloud drives exist but students rarely understand how they work internally. We need a secure, understandable system that stores
-files durably in the cloud, lets only authorised people access them, and keeps history so mistakes can be undone.
+---
+
+## 2. Problem Statement
+Conventional personal and ad-hoc cloud storage solutions face four compounding risks:
+1. Local drives and e-mail attachments lack centralized version history, auditability, and reliable remote access.
+2. Naively built web drives store binaries inside relational databases or expose predictable S3 URLs/IDs, creating IDOR and data-exfiltration vulnerabilities.
+3. Even with encrypted storage, credentialed ransomware or malicious scripts on a client device can rapidly encrypt, overwrite, or bulk-delete user files before administrators notice.
+4. Disaster recovery mechanisms often skip cryptographic integrity checks prior to restoration or allow unverified raw redirects when serving public links.
+
+---
 
 ## 3. Objectives
-1. Store files durably in cloud object storage, never inside the database.
-2. Allow access only to the owner or explicitly authorised users.
-3. Provide organisation (folders, search) and safety (trash, versions).
-4. Share files temporarily without making storage public.
-5. Detect duplicate content to save space.
-6. Apply secure development practices and demonstrate them with tests.
-7. Learn and demonstrate AWS S3, IAM, REST design, JPA and Spring Security.
+1. Decouple object storage (`STORAGE_PROVIDER=s3` on private AWS S3 or `STORAGE_PROVIDER=local` using AES-256-GCM) from transactional metadata in MySQL.
+2. Enforce strict server-side authorization (`404` for unauthorized/foreign resources) and stateless HS256 JWT authentication.
+3. Support resumable multi-GB uploads (`<= 5 GB`) via presigned S3 multipart PUTs and durable async/reconcilable server finalization without JVM memory buffering.
+4. Detect suspicious ransomware-like file burst behaviour (`MASS_DELETION`, `RAPID_MODIFICATION`, `UNUSUAL_UPLOAD_BURST`, `COMBINED_SUSPICIOUS_BEHAVIOUR`) within a 5-minute sliding window.
+5. Automatically engage per-account **Protective Mode (`423 LOCKED`)** at `riskScore >= 50` while keeping read and recovery operations online.
+6. Verify uploaded, downloaded, shared, and restored payloads end-to-end against SHA-256 digests, retaining verified checkpoints across permanent Trash deletion.
 
-## 4. Existing system
-Local disks/pen drives (no remote access, no backup), e-mail attachments (size limits, copies everywhere), and commercial drives
-(closed source; not suitable for learning internals). Many hobby projects store files in the database or in a public bucket and
-trust IDs sent by the browser — leading to data leaks.
+---
 
-## 5. Proposed system
-A layered Spring Boot application: browser → REST API → services → repositories → MySQL; services → AWS SDK → private S3 bucket.
-Authorization is enforced in the service layer on every call; shared access is explicit and revocable.
+## 4. Architecture & Storage Separation
+* **Presentation Tier (`src/main/resources/static/`):** 11 HTML screens (`index`, `login`, `register`, `dashboard`, `files`, `shared`, `trash`, `activity`, `security`, `recovery`, `profile`) backed by 13 vanilla ES modules in a dark enterprise console theme (`#202224` canvas, `#172B42` sidebar, `#111315` surfaces).
+* **API & Security Tier:** 12 Spring REST controllers (`/api/auth`, `/api/users`, `/api/files`, `/api/files/multipart`, `/api/folders`, `/api/shared`, `/api/dashboard`, `/api/activity`, `/api/security`, `/api/security/protection`, `/api/recovery`, `/api/health`) behind `JwtAuthenticationFilter` (`BCrypt` password hashing, stateless sessions).
+* **Business & Detection Services (`service/`):** Ownership checks, quota reservations under pessimistic locks, post-commit `SecurityBehaviorEventPublisher` (`TransactionPhase.AFTER_COMMIT`) + `RansomwareDetectionListener` (`REQUIRES_NEW`), `ProtectiveModeService` (`active_slot_key` lock), `IntegrityVerificationService` (`VerifyingDigestInputStream`), and `RecoveryService`.
+* **Storage Tier (`S3Service`):** Dual provider supporting AWS S3 (SSE-S3/SSE-KMS, versioning, TLS-only bucket policy, CORS, scoped 7-action IAM role) and AES-256-GCM local files (`LOCAL_STORAGE_DIR`).
+* **Database Tier (`15` tables — MySQL 8 in dev/prod, H2 in tests):** `users`, `folders`, `files`, `file_versions`, `file_shares`, `multipart_upload_sessions`, `multipart_upload_parts`, `activity_logs`, `security_behavior_events`, `security_alerts`, `account_protection_states`, `protection_audit_logs`, `recovery_checkpoints`, `integrity_incidents`, `recovery_audit_logs`.
 
-## 6. Advantages
-* Durable, encrypted, versioned storage (S3) with low-cost scaling.
-* Strong isolation between users; ids cannot be guessed to access data.
-* No secrets in code; IAM role in production; least-privilege permissions.
-* Undo mistakes: Trash and version history.
-* Duplicate detection by content, not name.
-* Clear layering makes it easy to explain and extend; automated tests guard behaviour.
+See [`ARCHITECTURE.md`](ARCHITECTURE.md), [`DATABASE.md`](DATABASE.md), [`API.md`](API.md), and [`SECURITY_DETECTION.md`](SECURITY_DETECTION.md) for complete diagrams and specifications.
 
-## 7. Limitations
-Uploads are buffered through the server (≤ 25 MB default); JWT stored in localStorage with client-side logout; no rate limiting,
-e-mail verification or password reset; admin dashboard and file rename not implemented; Hibernate-managed schema; simple prompt-based
-dialogs for share/version actions; no virus scanning.
+---
 
-## 8. Functional requirements
-FR1 register · FR2 login/logout · FR3 profile + change password · FR4 upload with type/size validation · FR5 list/download/metadata ·
-FR6 folders (create, rename, nest, delete-if-empty) · FR7 move files · FR8 search + sort · FR9 soft delete, restore, permanent delete ·
-FR10 versions: add, list, restore · FR11 duplicate detection · FR12 share with user (viewer/editor) · FR13 time-limited, revocable links ·
-FR14 dashboard (counts, storage, recents) · FR15 activity log · FR16 meaningful error responses.
+## 5. Module Descriptions
 
-## 9. Non-functional requirements
-Security (hashing, JWT, authZ, private bucket, encryption, least privilege) · Reliability (S3 durability, soft delete, versions) ·
-Performance (indexed lookups, streaming downloads, multipart upload) · Usability (responsive UI, toasts, clear messages) ·
-Maintainability (layers, DTOs, central exception handler, tests) · Portability (Docker, env-var config) · Auditability (activity log).
+| Module | Primary Classes | Responsibility |
+|---|---|---|
+| **Auth & Users** | `AuthService`, `UserService`, `JwtUtil`, `JwtAuthenticationFilter`, `SecurityConfig` | Registration, login, JWT verification, profile updates, password changes |
+| **Files & Folders** | `FileService`, `FolderService`, `FileUtils` | Single-request uploads (`<= 25 MB`), duplicate SHA-256 checks, moves, search/sort, hierarchical folders |
+| **Multipart Engine** | `MultipartUploadService`, `MultipartCleanupScheduler`, `FinalizationRecoveryScheduler`, `OrphanedObjectRecoveryService` | Multi-GB presigned S3 / chunked local uploads (`<= 5 GB`), quota reservations, pause/resume, crash-safe async finalization |
+| **Versioning & Sharing** | `FileVersionService`, `FileShareService`, `ShareController` | Immutable version keys, `USER` (`VIEWER`/`EDITOR`) & `LINK` (`VIEWER`, timed, revocable) sharing |
+| **Ransomware Detection** | `RansomwareDetectionService`, `RansomwareDetectionListener`, `SecurityBehaviorEventPublisher` | Post-commit 300s sliding window scoring (`0–100`), burst deduplication, escalation, resolution watermarks |
+| **Protective Mode** | `ProtectiveModeService`, `ProtectionController`, `ProtectiveModeActiveException` | Per-account automatic `423 LOCKED` guard on destructive/overwrite routes; self & `ADMIN` auditable release |
+| **Integrity & Recovery** | `IntegrityVerificationService`, `RecoveryService`, `VerifyingDigestInputStream`, `RecoveryController` | Streaming SHA-256 verification on downloads/restores/share links, `FULL_OBJECT` / `If-Match` / `VersionId` / staging TOCTOU defenses, protected checkpoints, `IntegrityIncident` tracking |
+| **Dashboard & Audit** | `DashboardService`, `ActivityLogService` | Real-time storage/security/recovery summaries and immutable user action logs |
 
-## 10. System architecture
-See `ARCHITECTURE.md`. Layers: Controller → Service → Repository → MySQL; Service → S3Service → AWS SDK → S3. Stateless server (JWT) so it can be scaled horizontally.
+---
 
-## 11. Database design
-See `DATABASE.md`: six tables — users, folders, files, file_versions, file_shares, activity_logs — related by foreign keys with indexes on owner, folder, checksum, share token, user and time.
+## 6. Implemented Security Guarantees & Testing Summary
+* **Zero Direct Unverified Redirects:** Public `/api/shared/links/{token}` endpoints stream SHA-256 verified bytes through `IntegrityVerificationService` in both `s3` and `local` modes (`Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`), failing closed with `409 FILE_INTEGRITY_CORRUPTED` if object bytes or identity change mid-flight.
+* **Least-Privilege AWS IAM:** Instance role policy ([`deploy/aws/iam-policy-filesphere-app.json`](../deploy/aws/iam-policy-filesphere-app.json)) restricts access to one bucket (`s3:ListBucket` + `PutObject`, `GetObject`, `GetObjectVersion`, `DeleteObject`, `AbortMultipartUpload`, `ListMultipartUploadParts`).
+* **Automated Verification (`210` tests, `0` failures, `0` skipped):**
+  * **122** Unit & configuration tests across **16** classes (`ProfileConfigurationTest`, `JwtUtilTest`, `FileUtilsTest`, `S3ServiceTest`, `FileServiceTest`, `FileShareServiceTest`, `FileVersionServiceTest`, `MultipartUploadServiceTest`, `Phase4FMultipartQueueServiceTest`, `OrphanedObjectRecoveryServiceTest`, `DashboardServiceTest`, `RansomwareDetectionServiceTest`, `ProtectiveModeServiceTest`, `IntegrityVerificationServiceTest`, `VerifyingDigestInputStreamTest`, `RecoveryServiceTest`).
+  * **88** Integration, security, and restart-persistence tests across **12** classes (`FileSphereApplicationTests`, `SecurityIntegrationTest`, `FileApiIntegrationTest`, `Phase4FBulkUploadAndSharingIntegrationTest`, `RansomwareDetectionIntegrationTest`, `ProtectiveModeIntegrationTest`, `IntegrityAndRecoveryIntegrationTest`, `CrossFeatureRegressionIntegrationTest`, and 4 `Persistent*RestartIntegrationTest` classes).
+  * **1** opt-in `@Tag("live-aws")` integration class (`LiveAwsS3IntegrationTest`, executed separately via `-Plive-aws`).
+* **Curated Verification Captures:** Verified dark enterprise desktop captures are archived in [`docs/screenshots/`](screenshots/README.md) (`landing.png`, `dashboard.png`, `files.png`, `security-center.png`, `recovery-center.png`).
 
-## 12. AWS architecture
-Private S3 bucket (block public access, versioning, SSE-S3, TLS-only policy, lifecycle rules); EC2 running the Docker image with an IAM
-role limited to four object actions on that bucket; RDS MySQL in a private network; Caddy/ALB for HTTPS; presigned URLs for temporary access.
-See `PHASE14-DEPLOYMENT.md`.
+---
 
-## 13. Module descriptions
-| Module | Responsibility |
-|---|---|
-| Authentication (`AuthService`, `JwtUtil`, `JwtAuthenticationFilter`, `SecurityConfig`) | register, login, BCrypt, issue/verify JWT, protect endpoints |
-| File (`FileService`) | upload, validation, hashing, listing/search, download, trash |
-| Storage (`S3Service`) | all S3 calls: put, multipart, get, delete, presign |
-| Folder (`FolderService`) | folder CRUD with ownership checks |
-| Version (`FileVersionService`) | new versions, history, restore |
-| Share (`FileShareService`) | user shares, link shares, revoke, resolve link |
-| Dashboard / Activity | statistics and audit trail |
-| User (`UserService`) | profile, password change |
-| Exception handling (`GlobalExceptionHandler`) | consistent safe JSON errors |
-| Frontend (`static/`) | pages + JS calling the API |
+## 7. Known Limitations vs. Future Enhancements
+| Area | Current Implementation | Future Enhancement |
+|---|---|---|
+| **Authentication Tokens** | Stateless HS256 JWT stored in browser `localStorage` (24 h expiry, client-side logout) | HttpOnly/SameSite cookie refresh rotation and server-side token blocklist |
+| **Admin Portal** | `Role.ADMIN` supports cross-account Protective Mode inspection and release (`/api/security/protection/*`) | Dedicated multi-tenant Admin analytics dashboard, global audit explorer, and user management endpoints |
+| **Account Controls** | Registration/login/profile/password change validated cleanly | Login rate limiting (Bucket4j / AWS WAF), e-mail verification, and password reset flow |
+| **File Operations** | Folder rename implemented; files preserve original names across versions | Standalone file rename endpoint and inline media preview thumbnails |
+| **Threat Engine** | Explainable deterministic rule engine + `423` protective lockdown + SHA-256 recovery | Hybrid ML behavioural anomaly scoring alongside existing deterministic rules |
+| **Schema Management** | Hibernate `update` (dev) / `validate` (`prod` profile) | Versioned database migrations with Flyway or Liquibase |
 
-## 14. API documentation
-See `API.md`.
+---
 
-## 15. Testing
-74 automated tests: 36 unit tests (`FileUtils`, `JwtUtil`, `FileService`, `FileShareService`), 37 integration/security tests with MockMvc + H2 + mocked S3,
-and 1 application-start smoke test. Covered: validation, duplicates, IDOR/cross-user access, tamper/expired tokens, trash flow, folders, sharing
-(viewer/revoke/link), versions, dashboard/activity, safe error output. Manual checks: curl scripts and S3 "AccessDenied" test (`PHASE13-TESTING.md`).
-CI runs the suite on every push.
+## 8. Viva Preparation Q&A
+1. **Why store binaries in S3/local encrypted storage and metadata in MySQL?** Relational queries (folder trees, ownership, SHA-256 duplicate lookup, sharing, alert windows, checkpoints) run fast in MySQL without bloating table spaces with multi-GB binary blobs; S3/encrypted files keep object storage scalable and cheap.
+2. **How does FileSphere prevent IDOR (Insecure Direct Object Reference)?** Every query resolves the actor solely from the verified JWT principal (`principal.getId()`) and checks ownership or active share permissions (`findByIdAndOwnerId`, `getAccessibleFile`, `getEditableFile`). Unauthorized/foreign IDs return `404` (never `403` confirming existence).
+3. **How are 3–5 GB uploads handled without out-of-memory errors?** Client requests initiate a persisted `MultipartUploadSession` (`POST /api/files/multipart/init`), reserve quota under a pessimistic owner lock, upload 16 MB parts either directly to S3 via short-lived presigned PUT URLs (`S3_PRESIGNED`) or via chunked streaming (`SERVER_CHUNKED`), and finalize asynchronously via S3 `ListParts` reconciliation.
+4. **Why publish ransomware telemetry on `TransactionPhase.AFTER_COMMIT` in `REQUIRES_NEW`?** Failed validations or rolled-back requests must never inflate risk scores, and any error inside the alert engine must never block or roll back legitimate user file operations.
+5. **How does Automatic Protective Mode avoid false-positive bricking and locking other users out?** State is isolated per user (`active_slot_key = USER_<id>`). Reaching `riskScore >= 50` blocks destructive deletes and version overwrites (`423 PROTECTIVE_MODE_ACTIVE`), while reads, downloads, Trash restores, and clean Recovery Checkpoint restores stay enabled. Release stamps `releasedEventWatermark` so benign follow-up operations do not immediately re-trigger protection.
+6. **How does FileSphere close TOCTOU (Time-of-Check to Time-of-Use) download tampering gaps?** Single-PUT S3 objects with `FULL_OBJECT` SHA-256 stream pinned via `If-Match(ETag)` + real `VersionId` (`412` on mismatch); multipart/legacy/local objects `<= 256 MiB` verify into an ephemeral private temp file before sending `HTTP 200 OK`; larger objects verify via preflight GET #1 followed by pinned GET #2 matched against GET #1's observed `ETag`/`VersionId` or local `ciphertextSize:mtime:gcmNonce` identity. Public share links verify bytes server-side (`no-referrer`) instead of redirecting via raw S3 URLs.
 
-## 16. Results
-*(Fill in after running on your machine.)* Record: number of tests passed (`mvn test`), screenshots of dashboard/files/trash/shared/activity,
-the S3 console showing Block Public Access ON + versioning + encryption, and the AccessDenied result for a plain object URL.
+---
 
-## 17. Future enhancements
-Admin dashboard and statistics; file rename; browser-direct presigned multipart upload; refresh tokens / httpOnly cookies; rate limiting and WAF;
-e-mail verification and password reset; Flyway migrations; storage quota enforcement; thumbnails/preview; virus scanning; CloudFront; S3 event notifications;
-mobile app.
-
-## 18. Conclusion
-FileSphere shows how a real cloud storage product separates concerns: bytes in S3, metadata in MySQL, rules in services. By enforcing authorization
-on the server, keeping the bucket private, avoiding hard-coded secrets and using least-privilege IAM, it demonstrates practical cloud security. The project
-meets its objectives and provides a base for further features.
-
-## 19. Viva questions and answers
-**Why cloud storage?** Durable, scalable, accessible anywhere, pay-for-use, no hardware to maintain; S3 stores copies across multiple facilities.
-
-**Why AWS S3?** Mature object storage with versioning, encryption, IAM integration, presigned URLs, lifecycle rules and a good Java SDK.
-
-**What is a bucket? An object?** A bucket is a globally-named container; an object is the file's data + metadata identified by a key inside the bucket.
-
-**Why MySQL if files are in S3?** Files need searching, ownership, folders, sharing and history — relational queries. S3 can't do "all PDFs owned by user 5 sorted by size".
-
-**Why not store files in MySQL?** Large binaries bloat and slow the database, make backups heavy, cost more than object storage and don't scale as well.
-
-**How does Java talk to S3?** Through the AWS SDK v2 `S3Client` (PutObject, GetObject, DeleteObject, multipart) and `S3Presigner`; credentials come from the default provider chain (env vars, `~/.aws`, or EC2 role).
-
-**What is a REST API?** HTTP-based interface where URLs are resources and methods are actions (GET read, POST create, PUT update, DELETE remove) exchanging JSON, stateless.
-
-**How does authentication work?** Login checks the BCrypt hash; server returns a signed JWT; client sends it on each request; `JwtAuthenticationFilter` verifies signature/expiry and sets the current user.
-
-**What is BCrypt / why hash?** One-way, salted, slow hashing; a database leak doesn't reveal passwords, and identical passwords produce different hashes.
-
-**How does authorization work?** After knowing who you are, services check what you may do: `findByIdAndOwnerId` for owner-only actions; `getAccessibleFile` allows owner or active share; `getEditableFile` requires EDITOR. Foreign ids return 404.
-
-**Why 404 instead of 403 for others' files?** A 403 would confirm the file exists; 404 reveals nothing.
-
-**What is IDOR and how do you prevent it?** Insecure Direct Object Reference: changing an id in the URL to reach someone else's data. We never trust ids alone — every query includes the owner or share check; tests prove it.
-
-**How do presigned URLs work?** The server, using its credentials, signs a URL for one object, one action and a short expiry. Whoever holds it can perform just that action until it expires; the bucket stays private.
-
-**How is sharing secure?** USER shares are rows checked on each request; LINK shares use a long random token, expiry and revoke flag checked on every open, then a 10-minute presigned URL.
-
-**How does S3 versioning work and how do you use it?** With versioning on, overwriting/deleting keeps older versions with version ids. We also give each uploaded version its own key and database row, so history is visible and restorable in the app; restoring creates a new version.
-
-**How does duplicate detection work? Why not compare names?** We compute SHA-256 of the content; same bytes → same hash. Names can match with different content, or differ with identical content, so only the hash is reliable. Checked per user before uploading to S3.
-
-**Why SHA-256 and not MD5?** MD5 is broken for collisions; SHA-256 is the standard secure choice.
-
-**What happens on delete?** Soft delete flag (Trash). Only "permanent delete" removes every version's S3 object and database rows.
-
-**How do you protect secrets?** Environment variables; `.gitignore` for `.env`; IAM role in production; JWT secret required at startup; error messages hide internals.
-
-**What is least privilege here?** The app's IAM policy allows only Put/Get/DeleteObject and AbortMultipartUpload on objects of one bucket — no listing, no other buckets, no admin rights.
-
-**Why is CSRF disabled?** We authenticate with an `Authorization` header, not cookies, so browsers don't attach credentials automatically; CSRF's mechanism doesn't apply. (If cookies were used, CSRF protection would be needed.)
-
-**What is multipart upload?** Splitting a big file into parts uploaded and verified separately then assembled by S3; failed parts can be retried, and aborted uploads are cleaned up.
-
-**Explain the complete architecture.** Browser calls REST controllers with a JWT; filter identifies the user; services enforce rules and use repositories (MySQL) for metadata and `S3Service` for bytes; the bucket is private; shares and presigned URLs provide controlled access; activity log records actions.
-
-**What would you improve?** Admin module, direct-to-S3 uploads, refresh tokens/rate limiting, Flyway, quota enforcement.
-
-## 20. Resume project description
-**FileSphere — Secure Cloud File Storage System** (Java, Spring Boot, MySQL, AWS S3, IAM, Docker) · *GitHub: your-link*
-* Built a full-stack cloud storage app with JWT authentication, BCrypt password hashing and role-based access using Spring Security.
-* Stored files in a private, encrypted, versioned Amazon S3 bucket via the AWS SDK for Java; metadata in MySQL with JPA/Hibernate.
-* Implemented folders, search, trash/restore, version history, SHA-256 duplicate detection, S3 multipart upload, and time-limited share links with presigned URLs.
-* Enforced server-side authorization against IDOR and applied least-privilege IAM; credentials supplied by environment variables / IAM roles only.
-* Wrote 74 unit, integration and security tests (JUnit 5, Mockito, MockMvc); containerised with Docker and automated CI with GitHub Actions; documented deployment on EC2 + RDS + S3.
-
-*Short version:* "Developed a secure cloud file-storage platform (Spring Boot, MySQL, AWS S3) with JWT auth, versioning, deduplication and presigned-URL sharing; 74 automated tests and Docker/CI deployment."
+## 9. Resume Summary
+**FileSphere — Secure Cloud File Management, Behaviour-Based Ransomware Detection & Verified Disaster Recovery** (Java 17, Spring Boot 3.3, MySQL 8, AWS S3, IAM, Docker) · https://github.com/thevibingteen/FileSphere
+* Engineered a dual-storage (`AWS S3` + `AES-256-GCM` local) Spring Boot cloud drive with HS256 JWT security, server-side IDOR isolation, version history, SHA-256 deduplication, granular sharing, and resumable multi-GB (`<= 5 GB`) multipart uploads.
+* Built a post-commit behavioural ransomware detection engine (`MASS_DELETION`, `RAPID_MODIFICATION`, `UNUSUAL_UPLOAD_BURST`), database-locked Automatic Protective Mode (`HTTP 423`), and TOCTOU-hardened SHA-256 Verified Disaster Recovery checkpoints surviving permanent deletion.
+* Validated with 210 automated unit, integration, security, and restart-persistence tests (JUnit 5, Mockito, MockMvc, H2), Docker non-root packaging, and GitHub Actions CI.

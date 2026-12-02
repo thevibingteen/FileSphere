@@ -15,6 +15,10 @@ erDiagram
   USERS ||--o{ FILE_SHARES : "shared_by / shared_with"
 ```
 
+## Storage Separation (Metadata vs File Objects)
+* **MySQL (`filesphere_db`)** stores relational metadata only: user accounts, folder trees, file attributes, SHA-256 checksums, version history pointers, direct/link shares, active multipart session tracking, and audit activity logs.
+* **AWS S3 (`<your-filesphere-s3-bucket>` in `ap-south-1`)** stores all actual uploaded file binaries when `STORAGE_PROVIDER=s3` (or encrypted local chunks when `STORAGE_PROVIDER=local`). Databases never store raw uploaded file payloads.
+
 ## users
 | Column | Type | Notes |
 |---|---|---|
@@ -90,10 +94,122 @@ id PK · **user_id FK→users** · action (enum: REGISTER, LOGIN, LOGOUT, UPLOAD
 FOLDER_CREATE, FOLDER_RENAME, FOLDER_DELETE, FILE_RENAME, FILE_MOVE, VERSION_RESTORE, PASSWORD_CHANGE) · target_type · target_id ·
 description (≤500) · created_at. Indexes: user_id, created_at.
 
+## security_behavior_events
+Immutable post-commit behavioural telemetry evaluated over the sliding monitoring window:
+- `id` PK · `event_key` (**unique**, idempotency key) · `actor_user_id` · `file_owner_user_id` · `category` (`FILE_UPLOAD_COMPLETED`, `FILE_DELETED_OR_TRASHED`, `FILE_VERSION_CREATED_OR_MODIFIED`) · `resource_id` (`files.id`) · `size_bytes` · `occurred_at` (`Clock`-stamped UTC timestamp).
+- Indexes: `idx_sec_evt_key` (unique), `idx_sec_evt_actor_time` (`actor_user_id, occurred_at`), `idx_sec_evt_actor_cat_time` (`actor_user_id, category, occurred_at`).
+
+## security_alerts
+Persistent behaviour-based security alerts scoped to authenticated accounts (`OPEN` / `ACKNOWLEDGED` / `RESOLVED`):
+- `id` PK · **user_id FK→users** · `detected_at`, `last_detected_at` · `monitoring_window_seconds`, `window_start_at`, `window_end_at` · `detection_categories` · `risk_score` (0–100) · `severity` (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`) · `suspicious_operation_count`, `deleted_files_count`, `modified_files_count`, `uploaded_files_count`, `uploaded_total_bytes` · `explanation` (≤1500 chars) · `occurrence_count` · `status` · `deduplication_key` (**unique**) · `active_deduplication_key` (nullable **unique** lock for active burst consolidation) · `acknowledged_at`, `resolved_at`, `resolved_event_watermark` · `created_at`, `updated_at`, `opt_lock_version`.
+- Indexes: `idx_sec_alert_user_detected` (`user_id, detected_at`), `idx_sec_alert_user_status_updated` (`user_id, status, updated_at`), `idx_sec_alert_user_last_detected` (`user_id, last_detected_at`), `idx_sec_alert_dedup_key` (unique), `idx_sec_alert_active_dedup_key` (unique).
+
+## account_protection_states (Phase 7)
+Persistent account-level Automatic Protective Mode episodes (`INACTIVE` absent, `ACTIVE`, `RELEASED`):
+- `id` PK · **user_id FK→users** · `status` (`ACTIVE`, `RELEASED`) · `active_slot_key` (nullable **unique**, `"USER_<id>"` while `ACTIVE`, `null` when `RELEASED` so only one active episode per user can exist while retaining full historical episodes) · `triggering_alert_id` · `risk_score_at_activation` · `trigger_summary` · `activated_at` · `last_state_updated_at` · `blocked_operations_count` · `released_at` · `released_by_user_id` · `released_by_email` · `release_reason` · `released_event_watermark` · `version` (`@Version`) · `created_at`, `updated_at`.
+- Indexes: `idx_prot_state_user_status` (`user_id, status`), `idx_prot_state_user_updated` (`user_id, last_state_updated_at`), `idx_prot_state_active_slot` (unique).
+
+## protection_audit_logs (Phase 7)
+Immutable audit log for protection activations, blocked high-risk attempts, and manual releases:
+- `id` PK · `account_id` · `actor_id` · `actor_email` · `protection_state_id` · `event_type` (`PROTECTION_ACTIVATED`, `PROTECTION_OPERATION_BLOCKED`, `PROTECTION_RELEASED`) · `restricted_operation` (nullable) · `target_resource_id` (nullable) · `related_alert_id` (nullable) · `risk_score` (nullable) · `release_reason` (nullable) · `details` · `occurred_at`, `created_at`.
+- Indexes: `idx_prot_audit_account_occurred` (`account_id, occurred_at`), `idx_prot_audit_event_type` (`event_type, occurred_at`).
+
+## Integrity & Disaster Recovery Tables (Phase 8)
+- `files` & `file_versions` gain nullable incremental integrity metadata (`checksum_algorithm`, `integrity_status` `UNVERIFIED|VERIFIED|CORRUPTED`, `last_verified_at`, `integrity_message`) compatible with `ddl-auto=update`.
+- **`recovery_checkpoints`**: `id` PK · `owner_id` · `source_file_id`, `source_file_version_id`, `source_folder_id` (non-cascading correlation IDs so checkpoints survive permanent file deletion) · `original_name`, `content_type`, `size_bytes`, `s3_key`, `s3_version_id` · `expected_checksum` (64-char SHA-256), `checksum_algorithm`, `version_number` · `integrity_status`, `recovery_status` (`ACTIVE|RESTORED|EXPIRED`), `source_file_deleted`, `source_file_deleted_at` · `trust_label` (`VERIFIED RECOVERY POINT`), `creation_risk_score`, `provenance` · `last_failure_reason`, `last_error_message`, `last_verified_at` · `restored_count`, `last_restored_at`, `last_restored_file_id`, `expires_at`, `created_at`, `updated_at`.
+- **`integrity_incidents`**: `id` PK · `owner_id` · `dedup_key` (nullable **unique**, cleared on `RESOLVED`) · `file_id`, `file_version_id`, `checkpoint_id`, `original_name`, `s3_key`, `operation`, `failure_reason`, `expected_checksum`, `actual_checksum`, `expected_size_bytes`, `actual_size_bytes`, `status` (`OPEN|RESOLVED`), `occurrence_count`, `details`, `first_detected_at`, `last_detected_at`, `resolved_at`, `resolution_notes`.
+- **`recovery_audit_logs`**: `id` PK · `owner_id`, `actor_id`, `actor_email`, `action`, `checkpoint_id`, `file_id`, `file_version_id`, `restored_file_id`, `restored_version_number`, `integrity_status`, `failure_reason`, `verified_checksum`, `details`, `occurred_at`.
+
+---
+
+## Local MySQL 8 Development Setup (`local-mysql-demo`)
+
+Normal local development uses **`local-mysql-demo`** (`src/main/resources/application-local-mysql-demo.properties`) connected to **MySQL Server 8** on `localhost:3306` alongside private **AWS S3**.
+
+### 1. Connection & Profile Defaults
+* **Spring Profile**: `local-mysql-demo`
+* **JDBC URL**: `jdbc:mysql://localhost:3306/filesphere_db?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC` (`DB_URL`)
+* **Username**: `DB_USERNAME` defaulting to `filesphere_app` (never defaults to `root`)
+* **Password**: Required `DB_PASSWORD` environment variable
+* **JWT Secret**: Required `JWT_SECRET` environment variable (at least 32 UTF-8 bytes)
+* **Storage**: `STORAGE_PROVIDER` defaults to `s3`, `AWS_REGION=ap-south-1`
+* **Schema & SQL logging**: `spring.jpa.hibernate.ddl-auto=${DDL_AUTO:update}`, `spring.jpa.show-sql=false`
+
+### 2. Least-Privilege `filesphere_app` Account Setup
+As a MySQL administrator (one-time local setup), create `filesphere_db` and grant `filesphere_app` only the schema privileges required by FileSphere (never global `*.*` or `SUPER`/`GRANT OPTION`):
+
+```sql
+CREATE DATABASE IF NOT EXISTS filesphere_db
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+
+CREATE USER IF NOT EXISTS 'filesphere_app'@'localhost'
+  IDENTIFIED BY 'replace-with-a-strong-unique-password';
+
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES
+  ON filesphere_db.*
+  TO 'filesphere_app'@'localhost';
+
+FLUSH PRIVILEGES;
+```
+
+### 3. Launching FileSphere Safely on Windows PowerShell 5.1
+Run the launcher script from the repository root:
+
+```powershell
+.\scripts\run-filesphere-mysql.ps1
+```
+
+What [`scripts/run-filesphere-mysql.ps1`](../scripts/run-filesphere-mysql.ps1) enforces:
+* Confirms Windows service `MySQL80` is `Running`.
+* Prompts securely without echoing for `DB_PASSWORD` and `JWT_SECRET` (`Read-Host -AsSecureString`).
+* Exports `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `JWT_SECRET`, `STORAGE_PROVIDER=s3`, `AWS_PROFILE=filesphere-dev`, `AWS_REGION=ap-south-1`, `AWS_S3_BUCKET_NAME=<your-filesphere-s3-bucket>`, and existing multipart defaults strictly inside process-scoped environment variables.
+* Starts `java -jar target\filesphere-0.0.1-SNAPSHOT.jar --spring.profiles.active=local-mysql-demo --server.port=18089` without passing any secrets on the command line.
+* Restores/clears all temporary process environment variables in a `finally` block on exit.
+
+### 4. Verifying MySQL Usage
+1. Check application startup logs for the `local-mysql-demo` active profile and `HikariPool` JDBC connection to `jdbc:mysql://localhost:3306/filesphere_db` using `MySQLDialect`.
+2. Confirm `/api/health` returns `{"status":"UP","service":"FileSphere",...}` on `http://localhost:18089`.
+3. Inspect tables and rows inside MySQL as `filesphere_app`:
+   ```sql
+   USE filesphere_db;
+   SHOW TABLES;
+   SELECT COUNT(*) AS users_count FROM users;
+   SELECT COUNT(*) AS files_count FROM files;
+   ```
+
+### 5. Verifying AWS S3 Connectivity Independently
+Confirm temporary AWS console login credentials and private bucket access independently of Spring Boot:
+```powershell
+aws sts get-caller-identity --profile filesphere-dev
+aws s3api head-bucket --bucket <your-filesphere-s3-bucket> --profile filesphere-dev
+aws s3api list-objects-v2 --bucket <your-filesphere-s3-bucket> --profile filesphere-dev --max-items 5
+```
+
+### 6. Retaining, Restoring & Migrating From the H2 Fallback (`local-demo`)
+* Existing H2 data in `./data/filesphere-demo.mv.db` is preserved untouched.
+* To start using the H2 fallback again (for offline development without MySQL):
+  ```powershell
+  java -jar target\filesphere-0.0.1-SNAPSHOT.jar --spring.profiles.active=local-demo --server.port=18089
+  ```
+* **Safe Future H2 -> MySQL Migration Approach (never overwrite live tables automatically)**:
+  1. Keep `./data/filesphere-demo.mv.db` backed up read-only.
+  2. Export H2 records in topological dependency order (`users`, `folders`, `files`, `file_versions`, `file_shares`, `multipart_upload_sessions`, `multipart_upload_parts`, `activity_logs`) via H2 SQL/CSV export or a dedicated one-off migration script.
+  3. Because auto-increment `id`s and `s3_key` prefixes (`users/<id>/...`) are bound together, preserve original user IDs when inserting into an empty `filesphere_db` (or remap foreign keys carefully) and verify every `files.s3_key` / `file_versions.s3_key` still matches objects in AWS S3 before retiring `./data/`.
+
+### 7. Troubleshooting MySQL Connection Failures
+* **`MySQL80` is Stopped**: Start it via Services or `Start-Service MySQL80` (elevated PowerShell).
+* **`Public Key Retrieval is not allowed`**: Ensure `allowPublicKeyRetrieval=true` stays present on `DB_URL` for local `useSSL=false` MySQL 8 `caching_sha2_password` connections.
+* **`Access denied for user 'filesphere_app'@'localhost'`**: Verify the password matches what was granted to `'filesphere_app'@'localhost'` and that privileges were flushed (`FLUSH PRIVILEGES;`).
+* **`Unknown database 'filesphere_db'`**: Run `CREATE DATABASE filesphere_db;` as administrator before connecting with least-privilege `filesphere_app`.
+* **`WeakKeyException` / startup failure on `JWT_SECRET`**: Ensure `JWT_SECRET` is at least 32 UTF-8 bytes long.
+
+---
+
 ## Design decisions (viva-ready)
 * Files are **not** stored in MySQL (databases are poor/expensive for large binaries); MySQL stores *about* the file, S3 (or encrypted local dev store) stores the file bytes.
 * `checksum` indexed → duplicate check is one fast lookup per upload.
 * Quota enforcement sums retained bytes across non-permanently-deleted files (`files.size` + historical `file_versions.size`) **plus** `multipart_upload_sessions.declared_size` where `reserved_bytes_active = true` under pessimistic owner locks so concurrent uploads cannot exceed `storage_quota_bytes`.
 * Soft-delete flags (`deleted`) allow Trash/restore without touching storage objects.
-* Persistent local demo profile: run with `--spring.profiles.active=local-demo` to store metadata durably across restarts in `./data/filesphere-demo.mv.db` when MySQL is not running (automated tests still use isolated `h2:mem:filesphere_test`).
-* Production note: use Flyway migrations instead of `ddl-auto`.
+* Automated tests still use isolated in-memory `jdbc:h2:mem:filesphere_test` via `@ActiveProfiles("test")`.
+* Production note: use `SPRING_PROFILES_ACTIVE=prod` (`ddl-auto=validate`) with Flyway migrations in long-term deployments.

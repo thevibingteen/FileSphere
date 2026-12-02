@@ -40,8 +40,10 @@ Bytes are streamed from S3 through the server, so the browser never needs S3 acc
 
 ## 5. Public share link
 Owner creates a `LINK` share: long random token stored in MySQL with an expiry. Opening `/api/shared/links/{token}` (no login)
-checks token exists, not revoked, not expired, file not in trash → creates a **10-minute presigned URL** → `302` redirect.
-Revoking = flag in MySQL → link dies immediately; a leaked raw S3 URL dies in minutes.
+checks that the token exists, is not revoked or expired, and that the file is not in Trash, then streams verified bytes
+from storage (`s3` or `local`) through `IntegrityVerificationService.openVerifyingDownloadStream(...)` with `Referrer-Policy: no-referrer`,
+`X-Content-Type-Options: nosniff`, and `X-Frame-Options: DENY`. Revoking flips the flag in MySQL so access ends immediately with zero
+direct unverified S3 presigned redirects. See [SECURITY_DETECTION.md](SECURITY_DETECTION.md).
 
 ## 6. Versioning model
 Each upload of new content gets its **own S3 key** and a `file_versions` row (`version_number`, `s3_key`, `s3_version_id`).
@@ -51,3 +53,17 @@ S3 bucket versioning is also enabled as a safety net (accidental overwrite/delet
 ## 7. Trash and S3
 Delete = `deleted=true` in MySQL only; S3 object untouched. Restore flips it back. Permanent delete removes **every** version's S3 object
 and the DB rows (so nothing is orphaned and billed).
+
+## 8. Behaviour-based ransomware detection (Phase 6)
+Committed file uploads, trash/permanent deletions, and new file versions (including shared `EDITOR` uploads) publish post-commit `SecurityBehaviorSignal` domain events (`TransactionPhase.AFTER_COMMIT`). `RansomwareDetectionListener` evaluates the actor's 5-minute sliding window in isolated `REQUIRES_NEW` transactions (`security_behavior_events` + `security_alerts`) without affecting ordinary file operations. Background recovery jobs (`recoveryMode=true`), downloads, logins, and restores are excluded.
+
+When a live behaviour evaluation reaches the HIGH risk protective threshold (`app.security.protection.activation-risk-threshold=50`), `RansomwareDetectionService` triggers `ProtectiveModeService` inside the same user-locked transaction to persist an `ACTIVE` `AccountProtectionState` (`account_protection_states`) and `PROTECTION_ACTIVATED` audit entry (`protection_audit_logs`). Service-layer guards in `FileService`, `FileVersionService`, `FolderService`, and `MultipartUploadService` check protection both before storage I/O and inside database transactions (via pessimistic write locks on `active_slot_key`), returning HTTP `423 Locked` (`errorCode: "PROTECTIVE_MODE_ACTIVE"`) for blocked destructive actions while keeping downloads, Trash/version restores, browsing, alert review, and unrelated new uploads operational. See [SECURITY_DETECTION.md](SECURITY_DETECTION.md).
+
+## 9. SHA-256 Verified Disaster Recovery (Phase 8)
+Every file upload, version upload, multipart completion, streaming download (`VerifyingDigestInputStream`), manual integrity check, and disaster recovery restore enforces full-file SHA-256 verification via `IntegrityVerificationService` and `RecoveryService`.
+- Downloads (`GET /api/files/{id}/download`, `/versions/{versionId}/download`, local `/api/shared/links/{token}`) stream bytes incrementally in bounded memory and record `VERIFIED` only at clean EOF, rejecting known-corrupted files (`409 FILE_INTEGRITY_CORRUPTED`) and persisting deduplicated `IntegrityIncident` rows when tampering or missing storage objects are detected.
+- Eligible clean uploads outside Protective Mode with risk score `< 25` automatically register a protected `RecoveryCheckpoint` (`VERIFIED RECOVERY POINT`), retaining referenced storage keys across Trash permanent deletions and restoring corrupted or deleted files only after verify-before-restore SHA-256 re-verification succeeds.
+- **Phase 9 Download Integrity & TOCTOU Pinning Architecture:** Every download path (authenticated files, historical versions, shared files, and public `/api/shared/links/{token}` links in both `s3` and `local` modes) verifies bytes via `IntegrityVerificationService.openVerifyingDownloadStream` and commits `ActivityAction.DOWNLOAD` only after verified stream open succeeds:
+  - S3 single-PUT objects with confirmed matching AWS `FULL_OBJECT` SHA-256 (and at least one validator: `ETag` or real `VersionId`) stream once via `S3Service.openPinnedObjectStream` pinned with `If-Match(ETag)` + real S3 `VersionId` (when bucket versioning supplies one) and wrapped in `VerifyingDigestInputStream`. Any `412 Precondition Failed` or response identity/checksum mismatch fails closed with `HTTP 409 Conflict` + persistent `IntegrityIncident` before bytes are sent.
+  - Multipart (`COMPOSITE`), legacy, or `local` encrypted objects up to `256 MiB` verify via a single GET into an ephemeral private temp file (`OWNER_READ`/`OWNER_WRITE` POSIX permissions where supported, deleted on close or failure) before `HTTP 200 OK`; larger objects run O(1) preflight GET #1 (`S3Service.openObjectWithIdentity`) followed by GET #2 strictly pinned to GET #1's observed `ETag` + real `VersionId` (S3) or `ciphertextSize:mtime:gcmNonce` identity token (`local` AES-256-GCM), failing closed with `409 Conflict` if replaced between preflight and delivery.
+  - See [SECURITY_DETECTION.md](SECURITY_DETECTION.md).

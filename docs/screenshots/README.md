@@ -1,13 +1,11 @@
-# Screenshots
-Run the app, then capture these pages (use browser dev tools "Capture screenshot" or Win+Shift+S) and save them here:
+# FileSphere Screenshots
 
-| File name | Page |
-|---|---|
-| `dashboard.png` | dashboard.html after uploading a few files |
-| `files.png` | files.html with folders + files |
-| `trash.png` | trash.html |
-| `shared.png` | shared.html |
-| `activity.png` | activity.html |
-| `s3-private.png` | S3 console → bucket → "Block all public access: On" (hide your account ID) |
+Curated dark AWS-inspired enterprise screenshots captured from the running FileSphere application (`local-demo` profile using local H2 database and encrypted local storage with dummy sample files — zero live user data, credentials, or tokens exposed):
 
-Do NOT include screenshots showing access keys, tokens, account IDs or real personal files.
+| Screenshot | View | Description |
+|---|---|---|
+| [`landing.png`](landing.png) | `index.html` | Public workspace entry page with live health status indicator and feature architecture overview |
+| [`dashboard.png`](dashboard.png) | `dashboard.html` | Storage quota meter, KPI summary cards, recent files with SHA-256 `VERIFIED` status, activity log, and recovery metrics |
+| [`files.png`](files.png) | `files.html` | Encrypted drive workspace featuring drag-and-drop upload queue, folder hierarchy, search/sort filters, and integrity status |
+| [`security-center.png`](security-center.png) | `security.html` | Live behaviour-based ransomware detection (`HIGH 55/100`), `ACTIVE` Automatic Protective Mode banner, restricted policy summary, and alert triage |
+| [`recovery-center.png`](recovery-center.png) | `recovery.html` | SHA-256 disaster recovery checkpoint inventory, digest viewer, on-demand verification, and verified version restoration |

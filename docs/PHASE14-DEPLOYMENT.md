@@ -10,7 +10,7 @@ Rules we keep: no AWS keys anywhere, private bucket, least-privilege IAM, HTTPS,
     │                 │  http://127.0.0.1:8080  (never exposed publicly)
     │                 ▼
     │     ┌───────── EC2 instance ─────────┐
-    │     │  Docker container: FileSphere  │──── IAM ROLE (temporary keys, 5 S3 actions only)──▶ S3 bucket (PRIVATE,
+    │     │  Docker container: FileSphere  │──── IAM ROLE (temporary keys, scoped S3 policy) ──▶ S3 bucket (PRIVATE,
     │     └────────────────────────────────┘                                                    versioned, encrypted)
     │                 │ port 3306 (only from EC2's security group)                                    ▲
     │                 ▼                                                                               │
@@ -29,7 +29,7 @@ Rules we keep: no AWS keys anywhere, private bucket, least-privilege IAM, HTTPS,
 | `Dockerfile`, `.dockerignore` | builds a small image; runs as a **non-root** user; health check on `/api/health` |
 | `docker-compose.yml` | run app + MySQL together locally in "production mode" (configurable `STORAGE_PROVIDER`, multipart & format settings) |
 | `.env.example` | template of variables (copy to `.env`, never commit `.env`) |
-| `deploy/aws/*.json` | IAM policy (5 S3 actions), TLS-only bucket policy, bucket CORS policy for direct browser multipart PUTs, lifecycle rules, EC2 trust policy |
+| `deploy/aws/*.json` | Scoped IAM policy (`s3:ListBucket` on bucket + 6 object actions), TLS-only bucket policy, bucket CORS policy for direct browser multipart PUTs, lifecycle rules, EC2 trust policy |
 | `.github/workflows/ci.yml` | GitHub runs all tests on every push |
 
 Replace `YOUR_BUCKET_NAME` in the JSON files and `your-filesphere-domain.example.com` in `deploy/aws/s3-cors.json` with your real bucket name and origin.
@@ -70,7 +70,7 @@ aws s3api put-bucket-lifecycle-configuration --bucket YOUR_BUCKET_NAME --lifecyc
 ```
 
 ## 6. Step C — IAM role for the server (least privilege)
-The code only ever calls: `PutObject`, `GetObject`, `DeleteObject`, `AbortMultipartUpload`, and `ListMultipartUploadParts` — so the policy grants exactly those five on objects in **this one bucket**, nothing else (no `ListBucket`, no `*`).
+The code calls `ListObjectsV2` on startup (`s3:ListBucket` on **this one bucket** for orphaned upload reconciliation) plus `PutObject`, `GetObject`, `GetObjectVersion`, `DeleteObject`, `AbortMultipartUpload`, and `ListMultipartUploadParts` on objects inside **this one bucket** — so the policy grants strictly those scoped permissions and never `*`.
 ```
 aws iam create-policy --policy-name FileSphereS3Access --policy-document file://deploy/aws/iam-policy-filesphere-app.json
 aws iam create-role --role-name FileSphereEc2Role --assume-role-policy-document file://deploy/aws/ec2-trust-policy.json
@@ -99,7 +99,7 @@ Note the *endpoint* (looks like `xxxx.region.rds.amazonaws.com`).
    (log out and back in)
 5. Get the code and build:
    ```
-   git clone YOUR_REPO_URL && cd FileSphere
+   git clone https://github.com/thevibingteen/FileSphere.git && cd FileSphere
    cp .env.example .env && nano .env      # DB_URL -> RDS endpoint, STORAGE_PROVIDER=s3, NO AWS keys!
    ```
    In `docker-compose.yml` or a prod compose file you can omit the local `db` container when using RDS. Run `DDL_AUTO=update` on the first start only, then remove it.
@@ -107,7 +107,7 @@ Note the *endpoint* (looks like `xxxx.region.rds.amazonaws.com`).
 ## 9. Step F — HTTPS
 You need a domain name pointing (A record) to the EC2 public IP. Install Caddy (see caddyserver.com/docs/install) and use this `Caddyfile`:
 ```
-yourdomain.com {
+your-filesphere-domain.example.com {
     reverse_proxy 127.0.0.1:8080
 }
 ```
@@ -116,8 +116,8 @@ Because the app runs with `server.forward-headers-strategy=framework`, it knows 
 
 ## 10. Verify
 ```
-curl https://yourdomain.com/api/health                 # {"status":"UP",...}
-curl -i https://yourdomain.com/api/files               # 401
+curl https://your-filesphere-domain.example.com/api/health                 # {"status":"UP",...}
+curl -i https://your-filesphere-domain.example.com/api/files               # 401
 ```
 In the browser: register → upload (small + 3 GB multipart video/archive) → download → share link → open link in a private window.
 In S3 console: the plain object URL still says **AccessDenied**.
@@ -141,7 +141,7 @@ Check current AWS pricing / free-tier rules for your account. When you finish de
 * JWT is kept in the browser's `localStorage` and logout is client-side; a stolen token works until it expires (24 h). Future: short-lived tokens + refresh, token blocklist.
 * No login rate-limiting yet. Future: Bucket4j / AWS WAF.
 * Tables are created by Hibernate; a production team would use Flyway migrations.
-* Admin dashboard endpoints/UI, ransomware-aware threat detection, and verified disaster recovery are planned future phases.
+* Standalone admin analytics/user-management UI, e-mail verification, and ML-based anomaly models are planned future enhancements (per-user behaviour-based ransomware detection, Automatic Protective Mode `423 LOCKED` with `ADMIN` cross-account release, and SHA-256 Verified Disaster Recovery are implemented).
 
 ## 14. Phase 14 checklist
 - [ ] `docker compose up --build` works locally and the app still starts after removing `DDL_AUTO`
@@ -149,4 +149,4 @@ Check current AWS pricing / free-tier rules for your account. When you finish de
 - [ ] EC2 uses an IAM **role**; no AWS keys on the server; `STORAGE_PROVIDER=s3`
 - [ ] RDS is not publicly accessible
 - [ ] HTTPS works; `/api/health` = UP
-- [ ] Small uploads, 3 GB+ multipart uploads, presigned share links, and Trash permanent deletion verified
+- [ ] Small uploads, 3 GB+ multipart uploads, SHA-256 verified public share links, and Trash permanent deletion verified

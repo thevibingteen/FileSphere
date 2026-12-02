@@ -25,7 +25,7 @@ Base URL: `http://localhost:8080` · All bodies are JSON unless stated · Authen
 | `GET /api/health` | liveness check → `{"status":"UP",...}` |
 | `POST /api/auth/register` | body `{name,email,password(min 8)}` → **201** `{token,tokenType,userId,name,email,role}` |
 | `POST /api/auth/login` | body `{email,password}` → **200** same shape; wrong credentials → 401 "Invalid email or password" |
-| `GET /api/shared/links/{token}` | open a public share link → **302** redirect to a short-lived presigned S3 URL when `STORAGE_PROVIDER=s3`, or streamed attachment in `local` mode; invalid/expired/revoked → 410 |
+| `GET /api/shared/links/{token}` | open a public share link → **200** SHA-256 verified attachment stream in both `s3` and `local` modes (`X-FileSphere-Integrity-Status`, `nosniff`; never bypasses verification with unverified `302` redirect); corrupted → `409`; invalid/expired/revoked → `410` |
 
 ```bash
 curl -X POST localhost:8080/api/auth/login -H "Content-Type: application/json" \
@@ -87,8 +87,9 @@ curl "localhost:8080/api/files?type=videos&sortBy=size&sortDir=desc" -H "Authori
 | Method & URL | Authorization | Request → Response |
 |---|---|---|
 | `POST /api/files/{id}/versions` | owner, or EDITOR share (VIEWER → 403) | multipart `file` → **201** FileResponse (new `currentVersion`); identical content → 409 |
-| `GET /api/files/{id}/versions` | owner | → `[{id,versionNumber,contentType,size,checksum,createdAt}]` newest first |
-| `POST /api/files/{id}/versions/{versionId}/restore` | owner | creates a **new** version with the old content (and restores `contentType`) → FileResponse |
+| `GET /api/files/{id}/versions` | owner | → `[{id,versionNumber,contentType,size,checksum,checksumAlgorithm,integrityStatus,lastVerifiedAt,integrityMessage,createdAt}]` newest first |
+| `GET /api/files/{id}/versions/{versionId}/download` | owner or active USER-share | → streamed version bytes through SHA-256 verifier; `409 FILE_INTEGRITY_CORRUPTED` if corrupted |
+| `POST /api/files/{id}/versions/{versionId}/restore` | owner | streams & verifies target version bytes before creating a new `FileVersion` (`409` if corrupted) → FileResponse |
 
 ## Folders (auth required, own folders only)
 | Method & URL | Request → Response |
@@ -116,5 +117,61 @@ Link to give someone: `http://host/api/shared/links/{shareToken}`
 | `GET /api/dashboard` | `{totalFiles,totalFolders,storageUsedBytes,storageQuotaBytes,sharedCount,trashCount,recentFiles[],recentActivity[]}` |
 | `GET /api/activity?page=0&size=20` | `[{id,action,description,createdAt}]` newest first; size capped at 100 |
 
+## Behaviour-Based Ransomware Security Monitoring (auth required, own data only)
+All `/api/security/**` endpoints derive identity exclusively from the verified JWT principal; cross-user alert inspection or updates return `404`. See [SECURITY_DETECTION.md](SECURITY_DETECTION.md) for rule thresholds and risk scoring details.
+
+| Method & URL | Request / Query | Response |
+|---|---|---|
+| `GET /api/security/status` | — | `{enabled,riskScore,windowRiskScore,riskLevel,monitoringWindowSeconds,alertThreshold,activeAlertsCount,openAlertsCount,acknowledgedAlertsCount,resolvedAlertsCount,activeCategories[],windowMetrics,summary,evaluatedAt,protection}` |
+| `GET /api/security/alerts` | optional `page=0`, `size=20` (1–100), `status=OPEN\|ACKNOWLEDGED\|RESOLVED` | paginated `{content[],page,size,totalElements,totalPages,hasNext,hasPrevious}` |
+| `GET /api/security/alerts/{id}` | — | single `SecurityAlertResponse` (`id,detectedAt,lastDetectedAt,monitoringWindowSeconds,windowStartAt,windowEndAt,detectionCategories[],primaryCategory,riskScore,severity,suspiciousOperationCount,deletedFilesCount,modifiedFilesCount,uploadedFilesCount,uploadedTotalBytes,explanation,occurrenceCount,status,deduplicationKey,acknowledgedAt,resolvedAt,updatedAt`) |
+| `POST /api/security/alerts/{id}/acknowledge` | — | transitions `OPEN` → `ACKNOWLEDGED` (`400` if already `RESOLVED`) |
+| `POST /api/security/alerts/{id}/resolve` | — | transitions `OPEN`/`ACKNOWLEDGED` → `RESOLVED` and sets resolution watermark |
+
+## Automatic Protective Mode (Phase 7, auth required)
+Non-admin accounts can inspect, view history for, and (when `allow-self-release=true`) release **only their own** account; cross-account requests return `403`. `Role.ADMIN` accounts may inspect history/status and release any account (`targetAccountId`).
+
+| Method & URL | Request / Query | Response / Error Contract |
+|---|---|---|
+| `GET /api/security/protection/status` | optional `accountId` (admin-only cross-account) | `ProtectionStatusResponse` (`accountId,status [INACTIVE\|ACTIVE\|RELEASED],active,activationRiskThreshold,triggeringAlertId,triggeringAlertStatus,riskScoreAtActivation,triggerSummary,activatedAt,blockedOperationsCount,releasedAt,releasedByEmail,releaseReason,restrictedOperations[],permittedOperations[],alertReviewedForRelease,canRelease,releaseBlockedReason`) |
+| `GET /api/security/protection/history` | optional `accountId`, `page=0`, `size=20` (1–100) | paginated `ProtectionAuditPageResponse` (`PROTECTION_ACTIVATED`, `PROTECTION_OPERATION_BLOCKED`, `PROTECTION_RELEASED`) |
+| `POST /api/security/protection/release` | `{targetAccountId?, confirmed: true, reason: "<10-500 chars>"}` | updated `ProtectionStatusResponse` (`400` if unconfirmed, reason `< 10` chars, not active, or triggering alert still `OPEN`; `403` if unauthorized) |
+
+**Blocked Destructive Response (`423 Locked`):**
+When an account's protective mode is `ACTIVE`, blocked calls (`DELETE /api/files/{id}`, `DELETE /api/files/{id}/permanent`, `DELETE /api/folders/{id}`, `POST /api/files/{id}/versions`, `POST /api/files/{id}/versions/multipart/init`, and pre-initiated version multipart completions) return:
+```json
+{
+  "timestamp": "2026-11-30T14:00:00",
+  "status": 423,
+  "message": "Automatic Protective Mode is active on your account...",
+  "path": "/api/files/42",
+  "errorCode": "PROTECTIVE_MODE_ACTIVE",
+  "restrictedOperation": "MOVE_TO_TRASH",
+  "triggeringAlertId": 7,
+  "riskScoreAtActivation": 55
+}
+```
+Cross-user shared version overwrites omit `triggeringAlertId` and `riskScoreAtActivation` to avoid leaking owner alert metadata.
+
+## SHA-256 Integrity Verification & Disaster Recovery (Phase 8, auth required, own data only)
+All `/api/recovery/**` endpoints verify ownership strictly via JWT `principal.getId()`; cross-user access returns `404`.
+| Method & URL | Request / Query | Response / Error Contract |
+|---|---|---|
+| `GET /api/recovery/summary` | — | `RecoverySummaryResponse` (`verifiedCheckpoints,unverifiedCheckpoints,corruptedCheckpoints,restoredCheckpoints,recoverableDeletedCheckpoints,openIntegrityIncidents,resolvedIntegrityIncidents,...`) |
+| `GET /api/recovery/checkpoints` | optional `page=0`, `size=20`, `integrityStatus`, `recoveryStatus` | paginated `RecoveryCheckpointPageResponse` (each item includes `expectedChecksum`, `trustLabel`, `creationRiskScore`, `sourceFileDeleted`, `provenance`) |
+| `GET /api/recovery/checkpoints/{checkpointId}` | — | single `RecoveryCheckpointResponse` |
+| `POST /api/recovery/checkpoints/{checkpointId}/verify` | — | streams backing bytes & computes SHA-256 now → `IntegrityVerificationReportResponse` |
+| `POST /api/recovery/checkpoints/{checkpointId}/restore` | optional `{targetFilename?, targetFolderId?, reason?}` | verify-before-restore → `RestoreCheckpointResponse` (`409 FILE_INTEGRITY_CORRUPTED` if tampered/corrupted; succeeds during `ACTIVE` Protective Mode without releasing protection or creating alerts) |
+| `DELETE /api/recovery/checkpoints/{checkpointId}` | — | purges checkpoint + deletes storage object only when unreferenced elsewhere (`423 PROTECTIVE_MODE_ACTIVE` when protection active) |
+| `POST /api/recovery/files/{fileId}/verify` | — | streams current file bytes vs stored SHA-256 → `IntegrityVerificationReportResponse` (`baselineRequired=true` for legacy `UNVERIFIED` files without SHA-256 baseline) |
+| `POST /api/recovery/files/{fileId}/versions/{versionId}/verify` | — | streams historical version bytes vs stored SHA-256 → `IntegrityVerificationReportResponse` |
+| `POST /api/recovery/files/{fileId}/baseline` | `{reason}` (non-blank) | explicitly accepts computed SHA-256 baseline on `UNVERIFIED` legacy files (`409` if already `CORRUPTED`) |
+| `GET /api/recovery/incidents` | optional `page=0`, `size=20`, `status=OPEN\|RESOLVED` | paginated deduplicated `IntegrityIncidentPageResponse` (`occurrenceCount`, `failureReason`, `expectedChecksum`, `actualChecksum`) |
+| `POST /api/recovery/incidents/{incidentId}/resolve` | optional `{notes}` | resolves `OPEN` incident cleanly |
+| `GET /api/recovery/history` | optional `page=0`, `size=20` | paginated `RecoveryAuditPageResponse` |
+
+**Fail-Closed Integrity Errors (`409 Conflict` / `422 Unprocessable Entity`):**
+Corrupted downloads (`GET /api/files/{id}/download`, `/versions/{vid}/download`, `/api/shared/links/{token}`), mid-verification storage object replacements (`HTTP 412 Precondition Failed` / `StoragePreconditionFailedException` / identity mismatch between verification and delivery), tampered restores, or baseline acceptance on corrupted items return `errorCode: "FILE_INTEGRITY_CORRUPTED"` (`409`, `MISSING_STORAGE_OBJECT` `409`, or `LEGACY_BASELINE_UNAVAILABLE` `422`) **before** download headers are sent and without logging a false `DOWNLOAD` activity entry. Public share links (`/api/shared/links/{token}`) stream verified bytes through the backend SHA-256 pipeline in both `local` and `s3` modes instead of issuing unverified S3 `302` presigned redirects, and responses include `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, and `X-Frame-Options: DENY`.
+
 ## Not implemented yet
-Admin endpoints (the `ADMIN` role exists), file rename endpoint, ransomware-aware threat detection & verified disaster recovery (planned future phases).
+User management admin endpoints (beyond `ADMIN` cross-account protective mode inspection/release), file rename endpoint, ML-based anomaly models.

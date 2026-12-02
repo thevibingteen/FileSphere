@@ -23,14 +23,16 @@
 7. **Production**: attach an **IAM role** to EC2 instead of static keys (see `docs/PHASE14-DEPLOYMENT.md`), set `STORAGE_PROVIDER=s3`, `AWS_REGION`, and `AWS_S3_BUCKET_NAME`.
 8. **Test privacy**: upload a file, copy its S3 "Object URL", open it in a private window → must show *AccessDenied* (downloads only work through authorized API endpoints or short-lived presigned URLs).
 
-## Why these five permissions?
-| Permission | Used for |
-|---|---|
-| `s3:PutObject` | upload (and multipart create / part upload / complete) |
-| `s3:GetObject` | download and short-lived presigned download URLs |
-| `s3:DeleteObject` | permanent delete |
-| `s3:AbortMultipartUpload` | cancel or clean up failed/expired multipart uploads |
-| `s3:ListMultipartUploadParts` | verify/inspect in-progress multipart upload parts |
+## Why these permissions?
+| Permission | Scope | Used for |
+|---|---|---|
+| `s3:ListBucket` | Bucket | Startup orphaned-object reconciliation (`ListObjectsV2`) under `users/` |
+| `s3:PutObject` | Objects | Upload (and multipart create / part upload / complete) |
+| `s3:GetObject` | Objects | Download, SHA-256 verification, and short-lived presigned URLs |
+| `s3:GetObjectVersion` | Objects | Pinned immutable S3 `VersionId` reads when S3 Versioning is enabled |
+| `s3:DeleteObject` | Objects | Permanent delete when objects are not retained by active checkpoints |
+| `s3:AbortMultipartUpload` | Objects | Cancel or clean up failed/expired multipart uploads |
+| `s3:ListMultipartUploadParts` | Objects | Verify/inspect in-progress multipart upload parts |
 
 ## If a key ever leaks
 IAM → user → Security credentials → **Deactivate** then delete the key, create a new one, and review CloudTrail for unexpected use.

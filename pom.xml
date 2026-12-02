@@ -14,8 +14,8 @@
     <groupId>com.filesphere</groupId>
     <artifactId>filesphere</artifactId>
     <version>0.0.1-SNAPSHOT</version>
-    <name>filesphere</name>
-    <description>FileSphere - Secure Cloud File Storage and Management System</description>
+    <name>FileSphere</name>
+    <description>FileSphere: Secure Cloud File Management with Behaviour-Based Ransomware Detection and Verified Disaster Recovery</description>
 
     <properties>
         <java.version>17</java.version>

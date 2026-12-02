@@ -1,117 +1,113 @@
-# Phase 13 — Testing
+# Phase 13 — Testing & Verification Guide
 
-## 1. What we are building and WHY
-Automated tests are small programs that check your code for you. Without them, every new feature could
-silently break an old one. For a security-focused project they are also *proof* that your rules work
-("user B cannot open user A's file").
+## 1. Testing Strategy & Architecture
+Automated tests verify FileSphere's security boundaries, authorization isolation, storage encryption/streaming, multipart resume guarantees, ransomware detection rules, automatic protective mode (`HTTP 423`), and SHA-256 verified disaster recovery without touching live AWS buckets or production MySQL data.
 
-FileSphere has **74 tests** in three layers:
+The default `mvn test` suite runs **210 automated unit, configuration, integration, security, and restart-persistence tests across 28 test classes**:
 
-| Layer | What runs | Speed | Files |
-|---|---|---|---|
-| **Unit tests** | One class alone; database/S3 replaced by fakes (Mockito) | milliseconds | `FileUtilsTest`, `JwtUtilTest`, `FileServiceTest`, `FileShareServiceTest` |
-| **Integration tests** | The *real* app (controllers + security + JPA) with in-memory **H2** database; only S3 is faked | a few seconds each group | `FileApiIntegrationTest`, `SecurityIntegrationTest` |
-| **Smoke test** | Can Spring start at all? | one startup | `FileSphereApplicationTests` |
+| Layer | What Runs | Environment | Classes | Tests |
+|---|---|---|---|---|
+| **Unit & Configuration Tests** | Pure service/utility/JWT/config rules in isolation with Mockito fakes | JUnit 5 + Mockito | 16 | 122 |
+| **Integration, Security & Persistence Tests** | Full Spring Boot application + Spring Security + REST controllers + JPA transactions | `@ActiveProfiles("test")`, in-memory H2 (`jdbc:h2:mem:filesphere_test;MODE=MySQL`), `STORAGE_PROVIDER=local` AES-256-GCM | 12 | 88 |
+| **Default Automated Total** | Runs in CI (`.github/workflows/ci.yml`) and offline local builds | Zero AWS keys or MySQL required | **28** | **210** |
+| **Opt-In Live AWS Suite** | `LiveAwsS3IntegrationTest` (`@Tag("live-aws")`) | Excluded by default (`pom.xml` `<excludedGroups>live-aws</excludedGroups>`); enabled via `-Plive-aws` | 1 | 1 |
 
-**Why fake S3?** Tests must be free, fast, repeatable and must never touch your real bucket.
-**Why H2?** It is a database that lives only in memory, so tests never touch your real MySQL data.
+---
 
-## 2. New files (all inside your project)
+## 2. Complete Test Suite Inventory
+
+### 2.1 Unit & Configuration Test Classes (`122` tests across `16` classes)
+* `com.filesphere.config.ProfileConfigurationTest` (`6`) — verifies production/local-demo/test profile property contracts and fail-closed defaults
+* `com.filesphere.security.JwtUtilTest` (`7`) — HS256 token generation, claim extraction, tampering rejection, and expiry handling
+* `com.filesphere.service.DashboardServiceTest` (`1`) — summary counts, storage usage vs quota, and recent activity mapping
+* `com.filesphere.service.FileServiceTest` (`15`) — single-request upload, validation, duplicate SHA-256 checks, moves, trash/restore, permanent deletion
+* `com.filesphere.service.FileShareServiceTest` (`8`) — user-to-user sharing, link token generation/expiry, permission rules, revocation
+* `com.filesphere.service.FileVersionServiceTest` (`3`) — new version uploads, permission enforcement (`EDITOR` vs `VIEWER`), restore semantics
+* `com.filesphere.service.IntegrityVerificationServiceTest` (`11`) — full-file SHA-256 streaming verification (`VerifyingDigestInputStream`), `FULL_OBJECT` AWS fast-path, TOCTOU preflight & conditional `If-Match`/`VersionId` pinning, temp-file staging vs dual-GET verification
+* `com.filesphere.service.MultipartUploadServiceTest` (`12`) — session initiation, quota reservation, part presigning/chunking, S3 `ListParts` reconciliation, idempotent completion, abort cleanup
+* `com.filesphere.service.OrphanedObjectRecoveryServiceTest` (`1`) — orphaned S3/local storage reconciliation excluding protected checkpoints
+* `com.filesphere.service.Phase4FMultipartQueueServiceTest` (`2`) — concurrency queue limits, duplicate `clientUploadId` idempotency, reservation release
+* `com.filesphere.service.ProtectiveModeServiceTest` (`5`) — automatic protection activation at threshold, alert triage requirement, auditable release, watermark logic
+* `com.filesphere.service.RansomwareDetectionServiceTest` (`8`) — `MASS_DELETION`, `RAPID_MODIFICATION`, `UNUSUAL_UPLOAD_BURST`, `COMBINED_SUSPICIOUS_BEHAVIOUR`, sliding window bounds, score clamping (`0–100`), alert deduplication & resolution watermarks
+* `com.filesphere.service.RecoveryServiceTest` (`5`) — trusted checkpoint creation (`riskScore < 25`), corruption rejection, checkpoint retention, verified restore
+* `com.filesphere.service.S3ServiceTest` (`14`) — AWS SDK S3 operations, pinned `If-Match`/`VersionId` opens, `412 Precondition Failed` handling, local AES-256-GCM encryption (`CVLT1` format compatibility), path sanitization
+* `com.filesphere.service.VerifyingDigestInputStreamTest` (`5`) — streaming SHA-256 verification on EOF, truncated stream failure, corrupted byte rejection
+* `com.filesphere.util.FileUtilsTest` (`19`) — extension/MIME allowlist checks, dangerous executable rejection, key sanitization, SHA-256 utilities
+
+### 2.2 Integration, Security & Restart-Persistence Test Classes (`88` tests across `12` classes)
+* `com.filesphere.FileSphereApplicationTests` (`1`) — Spring Boot context startup under `test` profile
+* `com.filesphere.integration.CrossFeatureRegressionIntegrationTest` (`4`) — end-to-end interactions across multipart uploads, sharing, ransomware alerts, protective mode, and recovery restore
+* `com.filesphere.integration.FileApiIntegrationTest` (`40`) — IDOR protection (`404` on foreign IDs), upload/download round-trips, duplicate SHA-256 `409`, folder nesting/delete-if-empty, versioning, sharing, search/sort, trash/permanent delete
+* `com.filesphere.integration.IntegrityAndRecoveryIntegrationTest` (`7`) — fail-closed `409 FILE_INTEGRITY_CORRUPTED` on tampered downloads/restores, public `/api/shared/links/{token}` verified streaming + `Referrer-Policy: no-referrer`, recovery checkpoints surviving permanent delete, `IntegrityIncident` deduplication
+* `com.filesphere.integration.PersistentProtectionRestartIntegrationTest` (`1`) — `ACTIVE` protective mode survival across application restarts
+* `com.filesphere.integration.PersistentRecoveryCheckpointRestartIntegrationTest` (`1`) — trusted recovery checkpoint & permanent-delete retention survival across restarts
+* `com.filesphere.integration.PersistentRecoveryRestartIntegrationTest` (`1`) — multipart upload state recovery across restarts
+* `com.filesphere.integration.PersistentSecurityAlertRestartIntegrationTest` (`1`) — persistent security alert & resolution watermark survival across restarts
+* `com.filesphere.integration.Phase4FBulkUploadAndSharingIntegrationTest` (`3`) — bulk upload queue, server-chunked multipart endpoints, lookup & sharing flows
+* `com.filesphere.integration.ProtectiveModeIntegrationTest` (`5`) — `HTTP 423 PROTECTIVE_MODE_ACTIVE` enforcement on Trash/permanent delete/folder delete/version overwrite while reads, restores, and alert triage remain available; `ADMIN` & self release
+* `com.filesphere.integration.RansomwareDetectionIntegrationTest` (`8`) — post-commit domain event telemetry, false-positive exclusions, shared `EDITOR` attribution, alert lifecycle (`OPEN` → `ACKNOWLEDGED` → `RESOLVED`)
+* `com.filesphere.integration.SecurityIntegrationTest` (`16`) — `401` on missing/tampered/expired JWTs, password hashing/redaction, uniform login failure messages, CSP/security header checks, `410` expired/revoked links, safe error JSON without stack traces, dark-UI rebrand verification
+
+*(Shared helper base class: `com.filesphere.integration.AbstractIntegrationTest`.)*
+
+---
+
+## 3. Running Tests
+
+From the repository root (the folder containing `pom.xml`):
+
+```powershell
+# Run the complete default automated suite (210 tests, H2 + local AES storage)
+mvn test
+
+# Offline Maven run (after dependencies are cached in local ~/.m2)
+mvn -B -o test
+
+# Run a single test class
+mvn -Dtest=IntegrityAndRecoveryIntegrationTest test
+
+# Run a single test method
+mvn -Dtest=FileApiIntegrationTest#upload_duplicateContent_returns409_thisFileAlreadyExists test
 ```
-filesphere/src/test/
-├── resources/application-test.properties        <- test-only settings (H2, throw-away JWT key, 1 MB limit)
-└── java/com/filesphere/
-    ├── FileSphereApplicationTests.java          <- REPLACED (now uses the "test" profile)
-    ├── util/FileUtilsTest.java
-    ├── security/JwtUtilTest.java
-    ├── service/FileServiceTest.java
-    ├── service/FileShareServiceTest.java
-    └── integration/
-        ├── AbstractIntegrationTest.java         <- shared helpers (register user, upload file)
-        ├── SecurityIntegrationTest.java
-        └── FileApiIntegrationTest.java
-```
-Nothing in `src/main` changed for this phase. `pom.xml` already had `spring-boot-starter-test` and `h2`.
 
-## 3. Key ideas in simple language
-* `@ExtendWith(MockitoExtension.class)` + `@Mock` — creates fake repositories/S3. `when(...).thenReturn(...)`
-  tells a fake what to answer; `verify(s3Service, never()).uploadObject(...)` proves S3 was **not** called.
-* `@SpringBootTest` + `@AutoConfigureMockMvc` — starts the whole app and lets us send fake HTTP requests
-  with `mvc.perform(get("/api/files"))` without opening a real port.
-* `@ActiveProfiles("test")` — loads `application-test.properties` *on top of* `application.properties`.
-* `@MockBean S3Service` — swaps only the S3 class for a fake inside the running app.
-* Every integration test registers **fresh users with random emails**, so tests never depend on each other.
-
-## 4. What the tests prove
-**Security testing** (`SecurityIntegrationTest`): no token → 401 on every protected endpoint; garbage and
-*tampered* JWTs → 401; duplicate email → 409; weak password/invalid email → 400; wrong password and unknown
-email give the **same** message (so attackers can't discover who is registered); passwords never appear in
-responses; unknown share link → 410; errors contain no stack trace.
-
-**Authorization / IDOR testing** (`FileApiIntegrationTest`): a second user who guesses a file id gets **404**
-for metadata, download, delete, move, versions and share; can't upload into someone else's folder; lists and
-activity only show your own data; a VIEWER gets 403 when uploading a version; revoking a share removes access.
-
-**Upload/download testing**: allowed/disallowed type, too large, duplicate content under a different name
-(409 "This file already exists."), same name + different content allowed, same content by two *different*
-users allowed, S3 key stays under `users/<id>/` with no spaces/brackets, downloaded bytes equal uploaded bytes.
-
-**Feature flows**: trash → restore → permanent delete (S3 deleted only then), folders (rename, move, delete
-only when empty), search, version upload/list/restore, share link → 302 to presigned URL → 410 after revoke.
-
-## 5. How to run
-From the folder that contains `pom.xml`:
-```
-mvn test                      # all 74 tests
-mvn -Dtest=FileUtilsTest test # one class
-mvn -Dtest=FileApiIntegrationTest#upload_duplicateContent_returns409_thisFileAlreadyExists test  # one test
-```
-In IntelliJ: right-click `src/test/java` → **Run 'All Tests'**.
-
-**No MySQL, no AWS keys and no environment variables are needed for tests.**
-
-### Expected output (end of the run)
-```
-[INFO] Tests run: 74, Failures: 0, Errors: 0, Skipped: 0
+**Expected summary output:**
+```text
+[INFO] Tests run: 210, Failures: 0, Errors: 0, Skipped: 0
 [INFO] BUILD SUCCESS
 ```
-(Lots of Hibernate/Spring log lines before that are normal.)
 
-## 6. Common errors and fixes
-| Error | Cause | Fix |
-|---|---|---|
-| `Could not resolve placeholder 'jwt.secret'` | test profile not active | class needs `@ActiveProfiles("test")`; file must be `src/test/resources/application-test.properties` |
-| `Communications link failure` / MySQL error in tests | an old test without the test profile | make sure `FileSphereApplicationTests` was replaced |
-| `Table "USERS" not found` / SQL grammar error on H2 | a reserved word in a column name | copy the *first* error line to me; we rename that column |
-| `cannot find symbol ... record` | Java older than 17 | `java -version` must show 17+ |
-| A test fails with `Status expected:<X> but was:<Y>` | a real behaviour differs from what the test expects | paste the failing test name + message; we decide whether code or test is wrong |
-| `WeakKeyException` | JWT secret < 32 chars | only in tests you wrote yourself; use a longer string |
+### Opt-In Live AWS S3 Verification (`-Plive-aws`)
+`LiveAwsS3IntegrationTest` (`@Tag("live-aws")`) tests real S3 connectivity/operations against a live bucket and is intentionally excluded from default `mvn test` and GitHub Actions CI (`pom.xml`: `<surefire.excludedGroups>live-aws</surefire.excludedGroups>`). To run it manually against an existing test bucket:
 
-## 7. Manual API test with curl (real server, real MySQL + S3)
-Start the app normally, then:
-```bash
-# 1. register (copy the "token" from the reply)
-curl -s -X POST localhost:8080/api/auth/register -H "Content-Type: application/json" \
-  -d '{"name":"Test","email":"test@example.com","password":"Password123"}'
-export TOKEN=PASTE_TOKEN_HERE
-
-# 2. upload, list, download
-curl -s -X POST localhost:8080/api/files/upload -H "Authorization: Bearer $TOKEN" -F "file=@hello.txt"
-curl -s localhost:8080/api/files -H "Authorization: Bearer $TOKEN"
-curl -s -OJ localhost:8080/api/files/1/download -H "Authorization: Bearer $TOKEN"
-
-# 3. same file again -> 409 "This file already exists."
-curl -i -X POST localhost:8080/api/files/upload -H "Authorization: Bearer $TOKEN" -F "file=@hello.txt"
-
-# 4. no token -> 401
-curl -i localhost:8080/api/files
+```powershell
+$env:STORAGE_PROVIDER="s3"
+$env:AWS_REGION="ap-south-1"
+$env:AWS_S3_BUCKET_NAME="<your-filesphere-s3-bucket>"
+mvn -Plive-aws test
 ```
-Then check in the **AWS S3 console** that the object exists, is encrypted (SSE-S3), and that opening its plain
-Object URL in a browser gives **AccessDenied** (proof the bucket is private).
 
-## 8. Phase 13 checklist
-- [ ] `mvn test` → `Tests run: 74, Failures: 0`
-- [ ] I can explain the difference between a unit test and an integration test
-- [ ] I can explain why S3 is mocked and H2 is used in tests
-- [ ] Manual curl test: register, upload, duplicate 409, no-token 401 all behave as shown
-- [ ] Plain S3 object URL in a browser → AccessDenied
+---
+
+## 4. Manual API Verification with `curl` (Running MySQL + S3 Server)
+
+Start FileSphere (for example via `.\scripts\run-filesphere-mysql.ps1` on port `18089`, or Docker on `8080`), then run:
+
+```bash
+# 1. Health check
+curl -s http://localhost:8080/api/health
+
+# 2. Register and store JWT
+curl -s -X POST http://localhost:8080/api/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Test User","email":"test@example.com","password":"Password123"}'
+export TOKEN="<paste-jwt-token>"
+
+# 3. Upload, list, download, verify duplicate detection (409), check missing auth (401)
+curl -s -X POST http://localhost:8080/api/files/upload -H "Authorization: Bearer $TOKEN" -F "file=@sample.txt"
+curl -s http://localhost:8080/api/files -H "Authorization: Bearer $TOKEN"
+curl -i http://localhost:8080/api/files/1/download -H "Authorization: Bearer $TOKEN"
+curl -i -X POST http://localhost:8080/api/files/upload -H "Authorization: Bearer $TOKEN" -F "file=@sample.txt"
+curl -i http://localhost:8080/api/files
+```
+
+Verify in AWS S3 console that opening the raw S3 Object URL directly returns **`AccessDenied`**, confirming Block Public Access and private bucket policies are enforced.
