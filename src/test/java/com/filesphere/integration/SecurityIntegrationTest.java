@@ -7,6 +7,7 @@ import java.util.Map;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -26,6 +27,21 @@ class SecurityIntegrationTest extends AbstractIntegrationTest {
         mvc.perform(get("/api/activity")).andExpect(status().isUnauthorized());
         mvc.perform(get("/api/shared")).andExpect(status().isUnauthorized());
         mvc.perform(get("/api/files/1/download")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/security/status")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/security/alerts")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/security/alerts/1")).andExpect(status().isUnauthorized());
+        mvc.perform(post("/api/security/alerts/1/acknowledge")).andExpect(status().isUnauthorized());
+        mvc.perform(post("/api/security/alerts/1/resolve")).andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void arbitraryBrowserSuppliedAlertCreationEndpoint_doesNotExist() throws Exception {
+        TestUser user = registerUser("NoCreateAlert");
+        mvc.perform(post("/api/security/alerts")
+                        .header("Authorization", user.bearer())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"riskScore\":100}"))
+                .andExpect(status().is4xxClientError());
     }
 
     @Test
@@ -138,7 +154,8 @@ class SecurityIntegrationTest extends AbstractIntegrationTest {
 
         String[] pages = {
                 "/index.html", "/login.html", "/register.html", "/dashboard.html",
-                "/files.html", "/shared.html", "/trash.html", "/activity.html", "/profile.html"
+                "/files.html", "/shared.html", "/trash.html", "/activity.html",
+                "/security.html", "/recovery.html", "/profile.html"
         };
         for (String page : pages) {
             String html = mvc.perform(get(page))
@@ -148,7 +165,21 @@ class SecurityIntegrationTest extends AbstractIntegrationTest {
             org.junit.jupiter.api.Assertions.assertFalse(html.toLowerCase().contains("cloudvault"), "Unexpected old brand in " + page);
         }
 
+        String secJs = mvc.perform(get("/js/security-monitor.js")).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        org.junit.jupiter.api.Assertions.assertFalse(secJs.contains("#67E8F9"),
+                "security-monitor.js should not hardcode unreadable light-cyan link text on light surface");
+
         String landingHtml = mvc.perform(get("/index.html")).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
         org.junit.jupiter.api.Assertions.assertTrue(landingHtml.contains("Your Files. Your Space. Your Control."));
+    }
+
+    @Test
+    void responsesIncludeHardenedSecurityHeaders() throws Exception {
+        mvc.perform(get("/api/health"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                .andExpect(header().string("X-Frame-Options", "DENY"))
+                .andExpect(header().string("Referrer-Policy", "no-referrer"));
     }
 }

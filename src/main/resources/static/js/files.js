@@ -52,6 +52,23 @@ const uploadFormatsLabel = document.getElementById('upload-formats-label');
 const viewListBtn = document.getElementById('view-list-btn');
 const viewGridBtn = document.getElementById('view-grid-btn');
 const foldersHeading = document.getElementById('folders-heading');
+const protectionBannerSlot = document.getElementById('protection-banner-slot');
+let filesProtectionStatus = null;
+
+function isOperationProtected(opCode) {
+    if (!filesProtectionStatus || !filesProtectionStatus.active) return false;
+    const ops = filesProtectionStatus.restrictedOperations;
+    return !Array.isArray(ops) || ops.includes(opCode);
+}
+
+async function refreshFilesProtectionStatus() {
+    if (typeof fsFetchProtectionStatus !== 'function') return null;
+    filesProtectionStatus = await fsFetchProtectionStatus();
+    if (typeof fsRenderProtectionBanner === 'function') {
+        fsRenderProtectionBanner(protectionBannerSlot, filesProtectionStatus);
+    }
+    return filesProtectionStatus;
+}
 
 function getAllowedExtensions() {
     return (uploadConfig && Array.isArray(uploadConfig.allowedExtensions) && uploadConfig.allowedExtensions.length > 0)
@@ -350,6 +367,10 @@ async function loadFolders() {
                 onClick: (e) => { e.stopPropagation(); deleteFolder(f.id, f.name); }
             });
             deleteBtn.appendChild(fsIcon('trash', 14));
+            if (isOperationProtected('DELETE_FOLDER')) {
+                deleteBtn.disabled = true;
+                deleteBtn.title = 'Paused while Automatic Protective Mode is active. Review alerts in Security Center.';
+            }
 
             actions.append(renameBtn, deleteBtn);
             card.appendChild(actions);
@@ -388,10 +409,17 @@ function openActionMenu(triggerBtn, f) {
     menu.dataset.fileId = String(f.id);
     menu.setAttribute('role', 'menu');
 
+    const newVersionBlocked = isOperationProtected('UPLOAD_NEW_VERSION');
     const items = [
         { label: 'Move to folder', action: () => moveFile(f.id, f.originalName) },
         { label: 'Share', action: () => shareFile(f.id, f.originalName) },
-        { label: 'Upload new version', action: () => newVersion(f.id) },
+        { label: 'Verify SHA-256', action: () => verifyFileIntegrityNow(f.id) },
+        {
+            label: 'Upload new version',
+            disabled: newVersionBlocked,
+            title: newVersionBlocked ? 'Paused while Automatic Protective Mode is active.' : '',
+            action: () => newVersion(f.id)
+        },
         { label: 'Version history', action: () => showVersions(f.id, f.originalName) },
     ];
     items.forEach(item => {
@@ -402,6 +430,10 @@ function openActionMenu(triggerBtn, f) {
             onClick: () => { closeActionMenu(); item.action(); }
         });
         btn.setAttribute('role', 'menuitem');
+        if (item.disabled) {
+            btn.disabled = true;
+            if (item.title) btn.title = item.title;
+        }
         menu.appendChild(btn);
     });
 
@@ -413,6 +445,10 @@ function openActionMenu(triggerBtn, f) {
         onClick: () => { closeActionMenu(); deleteFile(f.id, f.originalName); }
     });
     trashItem.setAttribute('role', 'menuitem');
+    if (isOperationProtected('MOVE_TO_TRASH')) {
+        trashItem.disabled = true;
+        trashItem.title = 'Paused while Automatic Protective Mode is active. Review alerts in Security Center.';
+    }
     menu.appendChild(trashItem);
 
     document.body.appendChild(menu);
@@ -425,6 +461,18 @@ function openActionMenu(triggerBtn, f) {
     activeActionMenu = menu;
 }
 
+function integrityBadgeClass(status) {
+    switch (String(status || '').toUpperCase()) {
+        case 'VERIFIED':
+            return 'badge success';
+        case 'CORRUPTED':
+            return 'badge danger';
+        case 'UNVERIFIED':
+        default:
+            return 'badge warning';
+    }
+}
+
 function buildActionButtons(f) {
     const wrap = fsEl('div', { className: 'row-actions' });
 
@@ -435,6 +483,10 @@ function buildActionButtons(f) {
     });
     dlBtn.appendChild(fsIcon('download', 13));
     dlBtn.appendChild(fsEl('span', { text: 'Download' }));
+    if (String(f.integrityStatus || '').toUpperCase() === 'CORRUPTED') {
+        dlBtn.disabled = true;
+        dlBtn.title = 'Download blocked: SHA-256 verification detected corrupted storage bytes.';
+    }
     wrap.appendChild(dlBtn);
 
     const moreBtn = fsEl('button', {
@@ -458,10 +510,16 @@ function buildFileRow(f) {
     const nameTd = document.createElement('td');
     const cell = fsEl('div', { className: 'file-name-cell' });
     cell.appendChild(fsEl('span', { className: 'file-type-badge ' + meta.cls, text: meta.label }));
-    const textWrap = fsEl('div');
-    const titleRow = fsEl('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } });
-    titleRow.appendChild(fsEl('span', { className: 'file-title', text: f.originalName }));
-    titleRow.appendChild(fsEl('span', { className: 'badge', text: 'v' + f.currentVersion, style: { marginRight: '0' } }));
+    const textWrap = fsEl('div', { style: { minWidth: '0', flex: '1' } });
+    const titleRow = fsEl('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: '0' } });
+    titleRow.appendChild(fsEl('span', { className: 'file-title', text: f.originalName, title: f.originalName }));
+    titleRow.appendChild(fsEl('span', { className: 'badge', text: 'v' + f.currentVersion, style: { marginRight: '0', flexShrink: '0' } }));
+    const intStatus = f.integrityStatus || 'UNVERIFIED';
+    titleRow.appendChild(fsEl('span', {
+        className: integrityBadgeClass(intStatus),
+        text: intStatus,
+        title: f.integrityMessage || (f.checksum ? 'SHA-256: ' + f.checksum : '')
+    }));
     textWrap.appendChild(titleRow);
     cell.appendChild(textWrap);
     nameTd.appendChild(cell);
@@ -484,11 +542,15 @@ function buildFileCard(f) {
     const top = fsEl('div', { className: 'file-name-cell' });
     top.appendChild(fsEl('span', { className: 'file-type-badge ' + meta.cls, text: meta.label }));
     const info = fsEl('div', { style: { minWidth: '0', flex: '1' } });
-    info.appendChild(fsEl('div', { className: 'file-title', text: f.originalName }));
-    info.appendChild(fsEl('div', {
+    info.appendChild(fsEl('div', { className: 'file-title', text: f.originalName, title: f.originalName }));
+    const intStatus = f.integrityStatus || 'UNVERIFIED';
+    const subRow = fsEl('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap', marginTop: '3px' } });
+    subRow.appendChild(fsEl('span', {
         className: 'file-meta-sub',
         text: fsFormatSize(f.size) + ' • v' + f.currentVersion + ' • ' + new Date(f.createdAt).toLocaleDateString()
     }));
+    subRow.appendChild(fsEl('span', { className: integrityBadgeClass(intStatus), text: intStatus }));
+    info.appendChild(subRow);
     top.appendChild(info);
     card.appendChild(top);
 
@@ -573,11 +635,20 @@ async function loadFiles() {
     }
 }
 
-function loadEverything() {
+async function loadEverything() {
+    await refreshFilesProtectionStatus();
     renderBreadcrumb();
     loadFolders();
     loadFiles();
 }
+
+window.addEventListener('fs-protection-changed', () => loadEverything());
+window.addEventListener('fs-protection-blocked', () => {
+    refreshFilesProtectionStatus().then(() => {
+        loadFolders();
+        loadFiles();
+    });
+});
 
 async function openFileWithPickerOrInput() {
     if (typeof window.showOpenFilePicker === 'function') {
@@ -736,7 +807,15 @@ async function downloadFile(id, filename) {
     try {
         const response = await authFetch('/api/files/' + id + '/download');
         if (!response.ok) {
-            showToast('Download failed.', 'error');
+            let errMsg = 'Download failed.';
+            try {
+                const err = await response.json();
+                if (err && err.message) errMsg = err.message;
+            } catch (_) {
+                // Keep generic failure text when error body is non-JSON.
+            }
+            showToast(errMsg, 'error');
+            if (response.status === 409) loadFiles();
             return;
         }
         const blob = await response.blob();
@@ -748,6 +827,53 @@ async function downloadFile(id, filename) {
         window.URL.revokeObjectURL(url);
     } catch (_) {
         showToast('Network error while downloading file.', 'error');
+    }
+}
+
+async function downloadVersionFile(fileId, versionId, filename) {
+    try {
+        const response = await authFetch('/api/files/' + fileId + '/versions/' + versionId + '/download');
+        if (!response.ok) {
+            let errMsg = 'Version download failed.';
+            try {
+                const err = await response.json();
+                if (err && err.message) errMsg = err.message;
+            } catch (_) {
+                // Ignore non-JSON error payloads.
+            }
+            showToast(errMsg, 'error');
+            return;
+        }
+        const blob = await response.blob();
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.click();
+        window.URL.revokeObjectURL(url);
+    } catch (_) {
+        showToast('Network error while downloading version.', 'error');
+    }
+}
+
+async function verifyFileIntegrityNow(fileId, onVerified) {
+    try {
+        const response = await authFetch('/api/recovery/files/' + fileId + '/verify', { method: 'POST' });
+        const report = await response.json();
+        if (!response.ok) {
+            showToast(report.message || 'Verification failed.', 'error');
+            return;
+        }
+        showToast(report.message || (report.verified ? 'SHA-256 verified.' : 'Integrity failure detected.'), report.verified ? 'success' : 'error');
+        loadFiles();
+        if (window.FileSphereRecoveryCenter && typeof window.FileSphereRecoveryCenter.showVerificationReportModal === 'function') {
+            window.FileSphereRecoveryCenter.showVerificationReportModal(report, () => {
+                loadFiles();
+                if (typeof onVerified === 'function') onVerified();
+            });
+        }
+    } catch (_) {
+        showToast('Network error while verifying file integrity.', 'error');
     }
 }
 
@@ -765,7 +891,15 @@ function deleteFile(id, name) {
             try {
                 const response = await authFetch('/api/files/' + id, { method: 'DELETE' });
                 const data = await response.json();
-                if (!response.ok) { showToast(data.message || 'Delete failed', 'error'); return false; }
+                if (!response.ok) {
+                    if (typeof fsIsProtectiveModeError === 'function' && fsIsProtectiveModeError(response.status, data)) {
+                        fsShowProtectionBlockedFeedback(data);
+                        loadEverything();
+                    } else {
+                        showToast(data.message || 'Delete failed', 'error');
+                    }
+                    return false;
+                }
                 showToast('Moved to Trash.', 'success');
                 loadFiles();
                 return true;
@@ -811,14 +945,55 @@ async function showVersions(id, fileName) {
                 versions.forEach(v => {
                     const item = fsEl('div', { className: 'version-item' });
                     const left = fsEl('div');
-                    left.appendChild(fsEl('div', {
+                    const titleRow = fsEl('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } });
+                    titleRow.appendChild(fsEl('span', {
                         text: 'Version ' + v.versionNumber + (v.contentType ? ' (' + v.contentType + ')' : ''),
                         style: { color: 'var(--text-main)', fontWeight: '600', fontSize: '13.5px' }
                     }));
+                    const vStatus = v.integrityStatus || 'UNVERIFIED';
+                    titleRow.appendChild(fsEl('span', { className: integrityBadgeClass(vStatus), text: vStatus }));
+                    left.appendChild(titleRow);
+                    const shaShort = v.checksum ? (v.checksum.slice(0, 12) + '…' + v.checksum.slice(-8)) : '-';
                     left.appendChild(fsEl('div', {
                         className: 'muted',
-                        text: fsFormatSize(v.size) + ' • ' + new Date(v.createdAt).toLocaleString()
+                        title: v.checksum ? 'SHA-256: ' + v.checksum : '',
+                        text: fsFormatSize(v.size) + ' • SHA-256 ' + shaShort + ' • ' + new Date(v.createdAt).toLocaleString()
                     }));
+
+                    const actionGroup = fsEl('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } });
+                    const verifyBtn = fsEl('button', {
+                        type: 'button',
+                        className: 'small',
+                        text: 'Verify',
+                        onClick: async () => {
+                            verifyBtn.disabled = true;
+                            try {
+                                const res = await authFetch('/api/recovery/files/' + id + '/versions/' + v.id + '/verify', { method: 'POST' });
+                                const report = await res.json();
+                                if (!res.ok) { showToast(report.message || 'Verification failed', 'error'); return; }
+                                showToast(report.verified ? 'Version v' + v.versionNumber + ' verified.' : 'Integrity failure detected on v' + v.versionNumber + '.', report.verified ? 'success' : 'error');
+                                close();
+                                loadFiles();
+                                if (window.FileSphereRecoveryCenter) {
+                                    window.FileSphereRecoveryCenter.showVerificationReportModal(report, () => showVersions(id, fileName));
+                                }
+                            } catch (_) {
+                                showToast('Network error verifying version.', 'error');
+                            } finally {
+                                verifyBtn.disabled = false;
+                            }
+                        }
+                    });
+                    const verDlBtn = fsEl('button', {
+                        type: 'button',
+                        className: 'small btn-download',
+                        text: 'Download',
+                        onClick: () => downloadVersionFile(id, v.id, fileName)
+                    });
+                    if (vStatus === 'CORRUPTED') {
+                        verDlBtn.disabled = true;
+                        verDlBtn.title = 'Download refused: version failed SHA-256 verification.';
+                    }
 
                     const restoreBtn = fsEl('button', {
                         type: 'button',
@@ -840,7 +1015,12 @@ async function showVersions(id, fileName) {
                             }
                         }
                     });
-                    item.append(left, restoreBtn);
+                    if (vStatus === 'CORRUPTED') {
+                        restoreBtn.disabled = true;
+                        restoreBtn.title = 'Restore blocked: version is CORRUPTED.';
+                    }
+                    actionGroup.append(verifyBtn, verDlBtn, restoreBtn);
+                    item.append(left, actionGroup);
                     body.appendChild(item);
                 });
             }
@@ -1271,7 +1451,15 @@ function deleteFolder(id, name) {
             try {
                 const response = await authFetch('/api/folders/' + id, { method: 'DELETE' });
                 const data = await response.json();
-                if (!response.ok) { showToast(data.message || 'Delete failed', 'error'); return false; }
+                if (!response.ok) {
+                    if (typeof fsIsProtectiveModeError === 'function' && fsIsProtectiveModeError(response.status, data)) {
+                        fsShowProtectionBlockedFeedback(data);
+                        loadEverything();
+                    } else {
+                        showToast(data.message || 'Delete failed', 'error');
+                    }
+                    return false;
+                }
                 showToast('Folder deleted.', 'success');
                 loadFolders();
                 return true;

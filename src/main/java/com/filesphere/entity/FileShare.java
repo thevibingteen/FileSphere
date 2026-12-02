@@ -10,8 +10,8 @@ import java.time.LocalDateTime;
  * Represents ONE sharing grant: either
  *   (a) a direct user-to-user share (sharedWith is set, shareType=USER), or
  *   (b) a temporary public link (sharedWith is null, shareType=LINK,
- *       shareToken is set, and it is enforced by an S3 presigned URL
- *       under the hood -- see Phase 9).
+ *       shareToken is set, and downloads stream SHA-256 verified bytes
+ *       through the server in both S3 and local modes).
  *
  * "revoked" lets the owner cancel access early without waiting for
  * expiresAt, satisfying the "revocable where practical" requirement.

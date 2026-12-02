@@ -1,7 +1,9 @@
 package com.filesphere.dto;
 
 import com.filesphere.entity.File;
+import com.filesphere.entity.IntegrityStatus;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 
 /**
@@ -20,6 +22,10 @@ public class FileResponse {
     private String contentType;
     private Long size;
     private String checksum;
+    private String checksumAlgorithm;
+    private IntegrityStatus integrityStatus;
+    private Instant lastVerifiedAt;
+    private String integrityMessage;
     private int currentVersion;
     private boolean deleted;
     private LocalDateTime deletedAt;
@@ -33,6 +39,10 @@ public class FileResponse {
         dto.contentType = file.getContentType();
         dto.size = file.getSize();
         dto.checksum = file.getChecksum();
+        dto.checksumAlgorithm = file.getChecksumAlgorithm();
+        dto.integrityStatus = file.getIntegrityStatus();
+        dto.lastVerifiedAt = file.getLastVerifiedAt();
+        dto.integrityMessage = file.getIntegrityMessage();
         dto.currentVersion = file.getCurrentVersion();
         dto.deleted = file.isDeleted();
         dto.deletedAt = file.getDeletedAt();
@@ -59,6 +69,22 @@ public class FileResponse {
 
     public String getChecksum() {
         return checksum;
+    }
+
+    public String getChecksumAlgorithm() {
+        return checksumAlgorithm;
+    }
+
+    public IntegrityStatus getIntegrityStatus() {
+        return integrityStatus;
+    }
+
+    public Instant getLastVerifiedAt() {
+        return lastVerifiedAt;
+    }
+
+    public String getIntegrityMessage() {
+        return integrityMessage;
     }
 
     public int getCurrentVersion() {

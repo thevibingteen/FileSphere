@@ -4,6 +4,7 @@ import com.filesphere.config.S3Config;
 import com.filesphere.exception.InvalidRequestException;
 import com.filesphere.exception.ResourceNotFoundException;
 import com.filesphere.exception.StorageException;
+import com.filesphere.exception.StoragePreconditionFailedException;
 import com.filesphere.util.FileUtils;
 import org.springframework.test.util.ReflectionTestUtils;
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
@@ -90,6 +91,7 @@ class S3ServiceTest {
         assertEquals("users/1/folders/root/a.txt", req.key());
         assertEquals("text/plain", req.contentType());
         assertEquals(ServerSideEncryption.AES256, req.serverSideEncryption());
+        assertEquals(ChecksumAlgorithm.SHA256, req.checksumAlgorithm());
         assertEquals("true", req.metadata().get("filesphere-managed"));
     }
 
@@ -422,5 +424,120 @@ class S3ServiceTest {
         assertThrows(StorageException.class, () -> service.verifyCompletedMultipartObject(
                 "users/1/recovered.mkv", payload.length, expectedSha, false));
         verify(s3Client, never()).deleteObject(any(DeleteObjectRequest.class));
+    }
+
+    @Test
+    void s3OpenPinnedObjectStream_appliesVersionIdAndIfMatch_andFailsClosedOn412OrIdentityMismatch() throws Exception {
+        S3Service service = createS3Service("");
+        byte[] payload = "pinned-s3-payload".getBytes(StandardCharsets.UTF_8);
+        String b64Sha = Base64.getEncoder().encodeToString(
+                java.security.MessageDigest.getInstance("SHA-256").digest(payload));
+
+        ResponseInputStream<GetObjectResponse> getWithIdentity = new ResponseInputStream<>(
+                GetObjectResponse.builder()
+                        .eTag("\"etag-pin-1\"")
+                        .versionId("s3-ver-pin-1")
+                        .contentLength((long) payload.length)
+                        .checksumSHA256(b64Sha)
+                        .checksumType(ChecksumType.FULL_OBJECT)
+                        .build(),
+                AbortableInputStream.create(new ByteArrayInputStream(payload)));
+        when(s3Client.getObject(any(GetObjectRequest.class))).thenReturn(getWithIdentity);
+
+        S3Service.PinnedObjectStream initial = service.openObjectWithIdentity("users/1/pinned.mkv");
+        assertEquals("\"etag-pin-1\"", initial.eTag());
+        assertEquals("s3-ver-pin-1", initial.versionId());
+        assertEquals(payload.length, initial.contentLength());
+        assertEquals("FULL_OBJECT", initial.checksumType());
+        assertEquals(b64Sha, initial.checksumSha256());
+        try (InputStream s = initial.stream()) {
+            assertArrayEquals(payload, s.readAllBytes());
+        }
+
+        // Valid pinned read sends BOTH versionId and ifMatch
+        ResponseInputStream<GetObjectResponse> pinnedResp = new ResponseInputStream<>(
+                GetObjectResponse.builder()
+                        .eTag("\"etag-pin-1\"")
+                        .versionId("s3-ver-pin-1")
+                        .contentLength((long) payload.length)
+                        .build(),
+                AbortableInputStream.create(new ByteArrayInputStream(payload)));
+        when(s3Client.getObject(any(GetObjectRequest.class))).thenReturn(pinnedResp);
+
+        S3Service.PinnedObjectStream pinned = service.openPinnedObjectStream(
+                "users/1/pinned.mkv", "s3-ver-pin-1", "\"etag-pin-1\"", null);
+        try (InputStream s = pinned.stream()) {
+            assertArrayEquals(payload, s.readAllBytes());
+        }
+
+        ArgumentCaptor<GetObjectRequest> captor = ArgumentCaptor.forClass(GetObjectRequest.class);
+        verify(s3Client, atLeast(2)).getObject(captor.capture());
+        GetObjectRequest pinnedReq = captor.getAllValues().get(captor.getAllValues().size() - 1);
+        assertEquals("s3-ver-pin-1", pinnedReq.versionId());
+        assertEquals("\"etag-pin-1\"", pinnedReq.ifMatch());
+        assertEquals(ChecksumMode.ENABLED, pinnedReq.checksumMode());
+
+        // Unversioned bucket ("local-existing" or null) omits versionId and still enforces ifMatch
+        ResponseInputStream<GetObjectResponse> unversionedResp = new ResponseInputStream<>(
+                GetObjectResponse.builder().eTag("\"etag-only\"").contentLength((long) payload.length).build(),
+                AbortableInputStream.create(new ByteArrayInputStream(payload)));
+        when(s3Client.getObject(any(GetObjectRequest.class))).thenReturn(unversionedResp);
+        try (InputStream s = service.openPinnedObjectStream("users/1/pinned.mkv", null, "etag-only", null).stream()) {
+            assertArrayEquals(payload, s.readAllBytes());
+        }
+        verify(s3Client, times(3)).getObject(captor.capture());
+        GetObjectRequest unversionedReq = captor.getValue();
+        assertNull(unversionedReq.versionId());
+        assertEquals("\"etag-only\"", unversionedReq.ifMatch());
+
+        // Missing both VersionId and ETag refuses unpinned delivery without touching S3
+        assertThrows(StoragePreconditionFailedException.class,
+                () -> service.openPinnedObjectStream("users/1/pinned.mkv", null, "  ", null));
+
+        // 412 PreconditionFailed -> StoragePreconditionFailedException
+        AwsServiceException precondition412 = S3Exception.builder()
+                .statusCode(412)
+                .awsErrorDetails(AwsErrorDetails.builder().errorCode("PreconditionFailed").errorMessage("changed").build())
+                .build();
+        when(s3Client.getObject(any(GetObjectRequest.class))).thenThrow(precondition412);
+        assertThrows(StoragePreconditionFailedException.class,
+                () -> service.openPinnedObjectStream("users/1/pinned.mkv", "s3-ver-pin-1", "\"etag-pin-1\"", null));
+
+        // Returned GetObjectResponse ETag/VersionId mismatch -> fails closed before returning stream
+        ResponseInputStream<GetObjectResponse> mismatchedResp = new ResponseInputStream<>(
+                GetObjectResponse.builder().eTag("\"different-etag\"").versionId("s3-ver-pin-2").build(),
+                AbortableInputStream.create(new ByteArrayInputStream(payload)));
+        when(s3Client.getObject(any(GetObjectRequest.class))).thenReturn(mismatchedResp);
+        assertThrows(StoragePreconditionFailedException.class,
+                () -> service.openPinnedObjectStream("users/1/pinned.mkv", "s3-ver-pin-1", "\"etag-pin-1\"", null));
+    }
+
+    @Test
+    void localOpenPinnedObjectStream_detectsReplacementByCiphertextSizeMtimeAndNonce() throws Exception {
+        S3Service service = createLocalService();
+        String key = "users/9/folders/root/local-pinned.txt";
+        byte[] v1 = "SAME-LEN-PAYLOAD-1".getBytes(StandardCharsets.UTF_8);
+        byte[] v2 = "SAME-LEN-PAYLOAD-2".getBytes(StandardCharsets.UTF_8);
+
+        service.uploadObject(key, v1, "text/plain");
+        S3Service.PinnedObjectStream first = service.openObjectWithIdentity(key);
+        assertNotNull(first.localIdentityToken());
+        try (InputStream s = first.stream()) {
+            assertArrayEquals(v1, s.readAllBytes());
+        }
+
+        // Same identity token succeeds
+        S3Service.PinnedObjectStream pinnedOk = service.openPinnedObjectStream(
+                key, null, null, first.localIdentityToken());
+        try (InputStream s = pinnedOk.stream()) {
+            assertArrayEquals(v1, s.readAllBytes());
+        }
+
+        // Overwrite with DIFFERENT content of exact same byte length -> AES-GCM random nonce changes!
+        service.uploadObject(key, v2, "text/plain");
+        assertThrows(StoragePreconditionFailedException.class,
+                () -> service.openPinnedObjectStream(key, null, null, first.localIdentityToken()));
+        assertThrows(StoragePreconditionFailedException.class,
+                () -> service.openPinnedObjectStream(key, null, null, null));
     }
 }

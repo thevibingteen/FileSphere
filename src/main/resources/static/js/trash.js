@@ -3,13 +3,29 @@ if (!isLoggedIn()) {
 }
 
 const trashContainer = document.getElementById('trash-container');
+const protectionBannerSlot = document.getElementById('protection-banner-slot');
+let trashProtectionStatus = null;
+
+function isPermanentDeleteBlocked() {
+    if (!trashProtectionStatus || !trashProtectionStatus.active) return false;
+    const ops = trashProtectionStatus.restrictedOperations;
+    return !Array.isArray(ops) || ops.includes('PERMANENT_DELETE');
+}
 
 async function loadTrash() {
     fsClear(trashContainer);
     trashContainer.appendChild(fsEl('div', { className: 'card', text: 'Loading Trash...' }));
 
     try {
-        const response = await authFetch('/api/files/trash');
+        const [response, protection] = await Promise.all([
+            authFetch('/api/files/trash'),
+            typeof fsFetchProtectionStatus === 'function' ? fsFetchProtectionStatus() : Promise.resolve(null)
+        ]);
+        trashProtectionStatus = protection;
+        if (typeof fsRenderProtectionBanner === 'function') {
+            fsRenderProtectionBanner(protectionBannerSlot, trashProtectionStatus);
+        }
+
         const files = await response.json();
         if (!response.ok) throw new Error(files.message || 'Could not load Trash');
 
@@ -35,7 +51,8 @@ async function loadTrash() {
         const tbody = document.createElement('tbody');
         files.forEach(f => {
             const tr = document.createElement('tr');
-            tr.appendChild(fsEl('td', { text: f.originalName, style: { fontWeight: '600' } }));
+            tr.appendChild(fsEl('td', { style: { maxWidth: '380px' } }));
+            tr.lastChild.appendChild(fsEl('span', { className: 'file-title', text: f.originalName, title: f.originalName }));
             tr.appendChild(fsEl('td', { text: fsFormatSize(f.size) }));
             tr.appendChild(fsEl('td', { className: 'muted', text: new Date(f.deletedAt).toLocaleString() }));
 
@@ -47,12 +64,17 @@ async function loadTrash() {
                 text: 'Restore',
                 onClick: () => restoreFile(f.id)
             }));
-            actionsWrap.appendChild(fsEl('button', {
+            const permBtn = fsEl('button', {
                 type: 'button',
                 className: 'small btn-perm-delete',
                 text: 'Delete Forever',
                 onClick: () => permanentDelete(f.id, f.originalName)
-            }));
+            });
+            if (isPermanentDeleteBlocked()) {
+                permBtn.disabled = true;
+                permBtn.title = 'Paused while Automatic Protective Mode is active. Review alerts in Security Center.';
+            }
+            actionsWrap.appendChild(permBtn);
             actionsTd.appendChild(actionsWrap);
             tr.appendChild(actionsTd);
 
@@ -98,7 +120,15 @@ function permanentDelete(id, name) {
             try {
                 const response = await authFetch('/api/files/' + id + '/permanent', { method: 'DELETE' });
                 const data = await response.json();
-                if (!response.ok) { showToast(data.message || 'Permanent delete failed', 'error'); return false; }
+                if (!response.ok) {
+                    if (typeof fsIsProtectiveModeError === 'function' && fsIsProtectiveModeError(response.status, data)) {
+                        fsShowProtectionBlockedFeedback(data);
+                        loadTrash();
+                    } else {
+                        showToast(data.message || 'Permanent delete failed', 'error');
+                    }
+                    return false;
+                }
                 showToast('File permanently deleted.', 'success');
                 loadTrash();
                 return true;

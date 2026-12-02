@@ -13,6 +13,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.InputStream;
@@ -20,6 +21,7 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
 @Service
@@ -47,6 +49,9 @@ public class MultipartUploadService {
     private final S3Service s3Service;
     private final ActivityLogService activityLogService;
     private final TransactionTemplate txTemplate;
+    private final SecurityBehaviorEventPublisher behaviorEventPublisher;
+    private final ProtectiveModeService protectiveModeService;
+    private final RecoveryService recoveryService;
 
     private final ConcurrentHashMap<String, ReentrantLock> sessionFinalizationLocks = new ConcurrentHashMap<>();
     private final Set<String> activeBackgroundFinalizations = ConcurrentHashMap.newKeySet();
@@ -73,7 +78,6 @@ public class MultipartUploadService {
     @Value("${app.upload.max-concurrent-large-uploads:1}")
     private int maxConcurrentLargeUploads = 1;
 
-    @Autowired
     public MultipartUploadService(MultipartUploadSessionRepository sessionRepository,
                                   MultipartUploadPartRepository partRepository,
                                   FileRepository fileRepository,
@@ -84,6 +88,58 @@ public class MultipartUploadService {
                                   S3Service s3Service,
                                   ActivityLogService activityLogService,
                                   PlatformTransactionManager transactionManager) {
+        this(sessionRepository, partRepository, fileRepository, fileVersionRepository,
+                folderRepository, userRepository, fileService, s3Service,
+                activityLogService, transactionManager, null, null, null);
+    }
+
+    public MultipartUploadService(MultipartUploadSessionRepository sessionRepository,
+                                  MultipartUploadPartRepository partRepository,
+                                  FileRepository fileRepository,
+                                  FileVersionRepository fileVersionRepository,
+                                  FolderRepository folderRepository,
+                                  UserRepository userRepository,
+                                  FileService fileService,
+                                  S3Service s3Service,
+                                  ActivityLogService activityLogService,
+                                  PlatformTransactionManager transactionManager,
+                                  SecurityBehaviorEventPublisher behaviorEventPublisher) {
+        this(sessionRepository, partRepository, fileRepository, fileVersionRepository,
+                folderRepository, userRepository, fileService, s3Service,
+                activityLogService, transactionManager, behaviorEventPublisher, null, null);
+    }
+
+    public MultipartUploadService(MultipartUploadSessionRepository sessionRepository,
+                                  MultipartUploadPartRepository partRepository,
+                                  FileRepository fileRepository,
+                                  FileVersionRepository fileVersionRepository,
+                                  FolderRepository folderRepository,
+                                  UserRepository userRepository,
+                                  FileService fileService,
+                                  S3Service s3Service,
+                                  ActivityLogService activityLogService,
+                                  PlatformTransactionManager transactionManager,
+                                  SecurityBehaviorEventPublisher behaviorEventPublisher,
+                                  ProtectiveModeService protectiveModeService) {
+        this(sessionRepository, partRepository, fileRepository, fileVersionRepository,
+                folderRepository, userRepository, fileService, s3Service,
+                activityLogService, transactionManager, behaviorEventPublisher, protectiveModeService, null);
+    }
+
+    @Autowired
+    public MultipartUploadService(MultipartUploadSessionRepository sessionRepository,
+                                  MultipartUploadPartRepository partRepository,
+                                  FileRepository fileRepository,
+                                  FileVersionRepository fileVersionRepository,
+                                  FolderRepository folderRepository,
+                                  UserRepository userRepository,
+                                  FileService fileService,
+                                  S3Service s3Service,
+                                  ActivityLogService activityLogService,
+                                  PlatformTransactionManager transactionManager,
+                                  SecurityBehaviorEventPublisher behaviorEventPublisher,
+                                  ProtectiveModeService protectiveModeService,
+                                  RecoveryService recoveryService) {
         this.sessionRepository = sessionRepository;
         this.partRepository = partRepository;
         this.fileRepository = fileRepository;
@@ -93,7 +149,10 @@ public class MultipartUploadService {
         this.fileService = fileService;
         this.s3Service = s3Service;
         this.activityLogService = activityLogService;
-        this.txTemplate = new TransactionTemplate(transactionManager);
+        this.txTemplate = transactionManager != null ? new TransactionTemplate(transactionManager) : null;
+        this.behaviorEventPublisher = behaviorEventPublisher;
+        this.protectiveModeService = protectiveModeService;
+        this.recoveryService = recoveryService;
     }
 
     private static ExecutorService createDefaultExecutor() {
@@ -150,36 +209,78 @@ public class MultipartUploadService {
         );
     }
 
-    @Transactional
     public MultipartInitResponse initNewFileUpload(Long ownerId, MultipartInitRequest request) {
-        User owner = fileService.lockOwner(ownerId);
-        expireStaleSessionsForOwner(owner.getId());
+        boolean outerTx = TransactionSynchronizationManager.isActualTransactionActive();
 
-        if (request.getFolderId() != null) {
-            folderRepository.findByIdAndOwnerIdAndDeletedFalse(request.getFolderId(), ownerId)
-                    .orElseThrow(() -> new ResourceNotFoundException("Folder not found"));
+        AtomicReference<ProtectiveModeActiveException> blockedRef = new AtomicReference<>();
+        AtomicReference<Long> blockedAccountRef = new AtomicReference<>();
+
+        MultipartInitResponse response = executeInTx(() -> {
+            User owner = fileService.lockOwner(ownerId);
+            ProtectiveModeActiveException blocked = checkProtectionInTx(ownerId, ownerId, false, blockedAccountRef);
+            if (blocked != null) {
+                blockedRef.set(blocked);
+                return null;
+            }
+            expireStaleSessionsForOwner(owner.getId());
+
+            if (request.getFolderId() != null) {
+                folderRepository.findByIdAndOwnerIdAndDeletedFalse(request.getFolderId(), ownerId)
+                        .orElseThrow(() -> new ResourceNotFoundException("Folder not found"));
+            }
+
+            return createSession(owner, owner, null, request.getFolderId(), request);
+        });
+
+        if (blockedRef.get() != null) {
+            if (!outerTx && protectiveModeService != null) {
+                protectiveModeService.recordBlockedOperationAttempt(
+                        blockedAccountRef.get(), ownerId, ProtectedOperation.NEW_FILE_UPLOAD, request.getFolderId());
+            }
+            throw blockedRef.get();
         }
-
-        return createSession(owner, owner, null, request.getFolderId(), request);
+        return response;
     }
 
-    @Transactional
     public MultipartInitResponse initNewVersionUpload(Long fileId, Long actingUserId, MultipartInitRequest request) {
-        File lockedTarget = fileRepository.findByIdForUpdate(fileId)
-                .or(() -> fileRepository.findById(fileId))
-                .orElseThrow(() -> new ResourceNotFoundException("File not found"));
-        File targetFile = fileService.getEditableFile(lockedTarget.getId(), actingUserId);
+        boolean outerTx = TransactionSynchronizationManager.isActualTransactionActive();
 
-        User quotaOwner = fileService.lockOwner(targetFile.getOwner().getId());
-        User actor = quotaOwner.getId().equals(actingUserId)
-                ? quotaOwner
-                : userRepository.findById(actingUserId)
-                    .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+        AtomicReference<ProtectiveModeActiveException> blockedRef = new AtomicReference<>();
+        AtomicReference<Long> blockedAccountRef = new AtomicReference<>();
 
-        expireStaleSessionsForOwner(quotaOwner.getId());
+        MultipartInitResponse response = executeInTx(() -> {
+            File lockedTarget = fileRepository.findByIdForUpdate(fileId)
+                    .or(() -> fileRepository.findById(fileId))
+                    .orElseThrow(() -> new ResourceNotFoundException("File not found"));
+            File targetFile = fileService.getEditableFile(lockedTarget.getId(), actingUserId);
 
-        Long folderId = targetFile.getFolder() != null ? targetFile.getFolder().getId() : null;
-        return createSession(actor, quotaOwner, targetFile, folderId, request);
+            User quotaOwner = fileService.lockOwner(targetFile.getOwner().getId());
+            ProtectiveModeActiveException blocked = checkProtectionInTx(
+                    actingUserId, quotaOwner.getId(), true, blockedAccountRef);
+            if (blocked != null) {
+                blockedRef.set(blocked);
+                return null;
+            }
+
+            User actor = quotaOwner.getId().equals(actingUserId)
+                    ? quotaOwner
+                    : userRepository.findById(actingUserId)
+                        .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+
+            expireStaleSessionsForOwner(quotaOwner.getId());
+
+            Long folderId = targetFile.getFolder() != null ? targetFile.getFolder().getId() : null;
+            return createSession(actor, quotaOwner, targetFile, folderId, request);
+        });
+
+        if (blockedRef.get() != null) {
+            if (!outerTx && protectiveModeService != null) {
+                protectiveModeService.recordBlockedOperationAttempt(
+                        blockedAccountRef.get(), actingUserId, ProtectedOperation.UPLOAD_NEW_VERSION, fileId);
+            }
+            throw blockedRef.get();
+        }
+        return response;
     }
 
     private MultipartInitResponse createSession(User sessionOwner,
@@ -806,8 +907,16 @@ public class MultipartUploadService {
     }
 
     private FileResponse runPhaseCPersistence(CompletionPrep prep, S3Service.CompletedMultipartResult storageResult) {
+        boolean outerTx = TransactionSynchronizationManager.isActualTransactionActive();
+        AtomicReference<SecurityBehaviorSignal> pendingSignal = new AtomicReference<>();
+        AtomicReference<ProtectiveModeActiveException> blockedRef = new AtomicReference<>();
+        AtomicReference<Long> blockedAccountRef = new AtomicReference<>();
+        AtomicReference<Long> versionIdRef = new AtomicReference<>();
+        AtomicReference<String> provenanceRef = new AtomicReference<>();
+        FileResponse response;
         try {
-            return txTemplate.execute(tx -> persistApplicationRecordsInTx(prep, storageResult));
+            response = txTemplate.execute(tx -> persistApplicationRecordsInTx(
+                    prep, storageResult, pendingSignal, blockedRef, blockedAccountRef, versionIdRef, provenanceRef));
         } catch (DuplicateFileException | InvalidRequestException | ResourceNotFoundException | UnauthorizedActionException ex) {
             // Preserve any completed object in S3 while terminating invalid/duplicate DB completion cleanly.
             markNonRetryableFailure(prep.sessionPk(), false, ex.getMessage());
@@ -817,10 +926,37 @@ public class MultipartUploadService {
             markRetryableFailure(prep.sessionPk(), ex.getMessage());
             throw ex;
         }
+        if (blockedRef.get() != null) {
+            ProtectiveModeActiveException blocked = blockedRef.get();
+            markRetryableFailure(prep.sessionPk(), blocked.getMessage());
+            if (!prep.recoveryMode() && !outerTx && protectiveModeService != null) {
+                ProtectedOperation op = prep.targetFileId() != null
+                        ? ProtectedOperation.UPLOAD_NEW_VERSION
+                        : ProtectedOperation.NEW_FILE_UPLOAD;
+                Long resId = prep.targetFileId() != null ? prep.targetFileId() : prep.folderId();
+                protectiveModeService.recordBlockedOperationAttempt(
+                        blockedAccountRef.get(), prep.actorId(), op, resId);
+            }
+            throw blocked;
+        }
+        if (pendingSignal.get() != null && behaviorEventPublisher != null) {
+            behaviorEventPublisher.publishPreparedSignal(pendingSignal.get());
+        }
+        if (recoveryService != null && response != null && versionIdRef.get() != null) {
+            fileService.scheduleCheckpointEvaluation(
+                    outerTx, prep.quotaOwnerId(), response.getId(), versionIdRef.get(), provenanceRef.get());
+        }
+        return response;
     }
 
-    private FileResponse persistApplicationRecordsInTx(CompletionPrep prep,
-                                                       S3Service.CompletedMultipartResult storageResult) {
+    private FileResponse persistApplicationRecordsInTx(
+            CompletionPrep prep,
+            S3Service.CompletedMultipartResult storageResult,
+            AtomicReference<SecurityBehaviorSignal> pendingSignalOut,
+            AtomicReference<ProtectiveModeActiveException> blockedOut,
+            AtomicReference<Long> blockedAccountOut,
+            AtomicReference<Long> persistedVersionIdOut,
+            AtomicReference<String> provenanceOut) {
         MultipartUploadSession session = sessionRepository.findByIdForUpdate(prep.sessionPk())
                 .or(() -> sessionRepository.findById(prep.sessionPk()))
                 .orElseThrow(() -> new ResourceNotFoundException("Upload session not found"));
@@ -840,18 +976,30 @@ public class MultipartUploadService {
         }
         User quotaOwner = fileService.lockOwner(prep.quotaOwnerId());
 
+        ProtectiveModeActiveException blocked = checkProtectionInTx(
+                prep.actorId(), quotaOwner.getId(), targetFile != null, blockedAccountOut);
+        if (blocked != null) {
+            blockedOut.set(blocked);
+            return null;
+        }
+
+        java.time.Instant now = java.time.Instant.now();
         FileResponse response;
         Long persistedFileId;
+        SecurityEventCategory behaviorCategory = null;
+        String behaviorEventKey = null;
+        long behaviorFileSize = storageResult.sizeBytes();
         if (targetFile == null) {
+            provenanceOut.set(prep.recoveryMode() ? "MULTIPART_RECOVERY" : "MULTIPART_UPLOAD");
             Optional<File> existingByKey = fileRepository.findByS3Key(session.getS3Key());
             File saved;
             if (existingByKey.isPresent()) {
                 saved = existingByKey.get();
                 persistedFileId = saved.getId();
-                boolean versionMissing = fileVersionRepository
-                        .findByFileIdAndS3Key(saved.getId(), session.getS3Key())
-                        .isEmpty();
-                if (versionMissing) {
+                behaviorFileSize = saved.getSize() != null ? saved.getSize() : storageResult.sizeBytes();
+                Optional<FileVersion> existingVer = fileVersionRepository
+                        .findByFileIdAndS3Key(saved.getId(), session.getS3Key());
+                if (existingVer.isEmpty()) {
                     FileVersion firstVersion = new FileVersion();
                     firstVersion.setFile(saved);
                     firstVersion.setVersionNumber(Math.max(1, saved.getCurrentVersion()));
@@ -860,10 +1008,20 @@ public class MultipartUploadService {
                     firstVersion.setContentType(session.getContentType());
                     firstVersion.setSize(saved.getSize());
                     firstVersion.setChecksum(storageResult.checksum());
-                    fileVersionRepository.saveAndFlush(firstVersion);
+                    firstVersion.setChecksumAlgorithm("SHA-256");
+                    firstVersion.setIntegrityStatus(IntegrityStatus.VERIFIED);
+                    firstVersion.setLastVerifiedAt(now);
+                    firstVersion.setIntegrityMessage("SHA-256 verified on multipart commit.");
+                    persistedVersionIdOut.set(fileVersionRepository.saveAndFlush(firstVersion).getId());
+                } else {
+                    persistedVersionIdOut.set(existingVer.get().getId());
                 }
                 if (session.getStatus() != MultipartUploadStatus.COMPLETED) {
                     activityLogService.log(quotaOwner, ActivityAction.UPLOAD, "Uploaded " + saved.getOriginalName());
+                    if (!prep.recoveryMode()) {
+                        behaviorCategory = SecurityEventCategory.FILE_UPLOAD_COMPLETED;
+                        behaviorEventKey = "UPLOAD:MP:" + session.getSessionId();
+                    }
                 }
                 response = FileResponse.from(saved);
             } else {
@@ -884,6 +1042,10 @@ public class MultipartUploadService {
                 file.setContentType(session.getContentType());
                 file.setSize(storageResult.sizeBytes());
                 file.setChecksum(storageResult.checksum());
+                file.setChecksumAlgorithm("SHA-256");
+                file.setIntegrityStatus(IntegrityStatus.VERIFIED);
+                file.setLastVerifiedAt(now);
+                file.setIntegrityMessage("SHA-256 verified on multipart commit.");
                 file.setOwner(quotaOwner);
                 file.setFolder(destinationFolder);
                 file.setCurrentVersion(1);
@@ -899,16 +1061,26 @@ public class MultipartUploadService {
                 firstVersion.setContentType(session.getContentType());
                 firstVersion.setSize(saved.getSize());
                 firstVersion.setChecksum(storageResult.checksum());
-                fileVersionRepository.saveAndFlush(firstVersion);
+                firstVersion.setChecksumAlgorithm("SHA-256");
+                firstVersion.setIntegrityStatus(IntegrityStatus.VERIFIED);
+                firstVersion.setLastVerifiedAt(now);
+                firstVersion.setIntegrityMessage("SHA-256 verified on multipart commit.");
+                persistedVersionIdOut.set(fileVersionRepository.saveAndFlush(firstVersion).getId());
 
                 activityLogService.log(quotaOwner, ActivityAction.UPLOAD, "Uploaded " + saved.getOriginalName());
+                if (!prep.recoveryMode()) {
+                    behaviorCategory = SecurityEventCategory.FILE_UPLOAD_COMPLETED;
+                    behaviorEventKey = "UPLOAD:MP:" + session.getSessionId();
+                }
                 response = FileResponse.from(saved);
             }
         } else {
+            provenanceOut.set(prep.recoveryMode() ? "MULTIPART_VERSION_RECOVERY" : "MULTIPART_VERSION_UPLOAD");
             Optional<FileVersion> existingVersion = fileVersionRepository
                     .findByFileIdAndS3Key(targetFile.getId(), session.getS3Key());
             if (existingVersion.isPresent()) {
                 persistedFileId = targetFile.getId();
+                persistedVersionIdOut.set(existingVersion.get().getId());
                 response = FileResponse.from(targetFile);
             } else {
                 if (storageResult.checksum().equals(targetFile.getChecksum())) {
@@ -924,11 +1096,19 @@ public class MultipartUploadService {
                 newVersion.setContentType(session.getContentType());
                 newVersion.setSize(storageResult.sizeBytes());
                 newVersion.setChecksum(storageResult.checksum());
-                fileVersionRepository.saveAndFlush(newVersion);
+                newVersion.setChecksumAlgorithm("SHA-256");
+                newVersion.setIntegrityStatus(IntegrityStatus.VERIFIED);
+                newVersion.setLastVerifiedAt(now);
+                newVersion.setIntegrityMessage("SHA-256 verified on multipart version commit.");
+                persistedVersionIdOut.set(fileVersionRepository.saveAndFlush(newVersion).getId());
 
                 targetFile.setS3Key(session.getS3Key());
                 targetFile.setSize(storageResult.sizeBytes());
                 targetFile.setChecksum(storageResult.checksum());
+                targetFile.setChecksumAlgorithm("SHA-256");
+                targetFile.setIntegrityStatus(IntegrityStatus.VERIFIED);
+                targetFile.setLastVerifiedAt(now);
+                targetFile.setIntegrityMessage("SHA-256 verified on multipart version commit.");
                 targetFile.setContentType(session.getContentType());
                 targetFile.setCurrentVersion(nextVersion);
                 File saved = fileRepository.saveAndFlush(targetFile);
@@ -938,6 +1118,10 @@ public class MultipartUploadService {
                         .orElseThrow(() -> new ResourceNotFoundException("User not found"));
                 activityLogService.log(actor, ActivityAction.UPLOAD,
                         "Uploaded a new version of \"" + targetFile.getOriginalName() + "\" (v" + nextVersion + ")");
+                if (!prep.recoveryMode()) {
+                    behaviorCategory = SecurityEventCategory.FILE_VERSION_CREATED_OR_MODIFIED;
+                    behaviorEventKey = "VERSION:FILE:" + persistedFileId + ":V" + nextVersion + ":MP:" + session.getSessionId();
+                }
                 response = FileResponse.from(saved);
             }
         }
@@ -954,6 +1138,17 @@ public class MultipartUploadService {
         sessionRepository.saveAndFlush(session);
         partRepository.deleteBySessionId(session.getId());
 
+        if (behaviorCategory != null && !prep.recoveryMode() && behaviorEventPublisher != null) {
+            pendingSignalOut.set(behaviorEventPublisher.buildValidatedSignal(
+                    behaviorEventKey,
+                    prep.actorId(),
+                    quotaOwner.getId(),
+                    behaviorCategory,
+                    persistedFileId,
+                    behaviorFileSize,
+                    false));
+        }
+
         return response;
     }
 
@@ -962,22 +1157,41 @@ public class MultipartUploadService {
                                                  MultipartCompleteRequest request,
                                                  StorageSyncResult storageSync,
                                                  boolean recoveryMode) {
-        return txTemplate.execute(tx -> {
+        boolean outerTx = TransactionSynchronizationManager.isActualTransactionActive();
+        AtomicReference<ProtectiveModeActiveException> blockedRef = new AtomicReference<>();
+        AtomicReference<Long> blockedAccountRef = new AtomicReference<>();
+        AtomicReference<Long> blockedResourceRef = new AtomicReference<>();
+        AtomicReference<ProtectedOperation> blockedOpRef = new AtomicReference<>();
+
+        CompletionPrep result = txTemplate.execute(tx -> {
             MultipartUploadSession session = lockOwnedSession(sessionId, actorId);
             if (session.getStatus() == MultipartUploadStatus.COMPLETED && session.getCompletedFileId() != null) {
                 return new CompletionPrep(
                         loadIdempotentCompletedFile(session.getId()),
                         session.getId(), actorId, null, null, null, null, null, 0L, null,
-                        List.of(), false, null, null, null, null, null);
+                        List.of(), false, null, null, null, null, null, recoveryMode);
             }
 
             if (session.getStatus() == MultipartUploadStatus.ABORTED) {
                 return new CompletionPrep(null, session.getId(), actorId, null, null, null, null, null, 0L, null,
-                        List.of(), false, null, null, null, null, "Upload session was aborted.");
+                        List.of(), false, null, null, null, null, "Upload session was aborted.", recoveryMode);
             }
             if (session.getStatus() == MultipartUploadStatus.FAILED) {
                 return new CompletionPrep(null, session.getId(), actorId, null, null, null, null, null, 0L, null,
-                        List.of(), false, null, null, null, null, "Upload session has failed and cannot be completed.");
+                        List.of(), false, null, null, null, null, "Upload session has failed and cannot be completed.", recoveryMode);
+            }
+
+            Long targetFileIdCheck = session.getTargetFile() != null ? session.getTargetFile().getId() : null;
+            Long quotaOwnerIdCheck = session.getQuotaOwner().getId();
+            ProtectiveModeActiveException blocked = checkProtectionInTx(
+                    actorId, quotaOwnerIdCheck, targetFileIdCheck != null, blockedAccountRef);
+            if (blocked != null) {
+                blockedRef.set(blocked);
+                blockedOpRef.set(targetFileIdCheck != null
+                        ? ProtectedOperation.UPLOAD_NEW_VERSION
+                        : ProtectedOperation.NEW_FILE_UPLOAD);
+                blockedResourceRef.set(targetFileIdCheck != null ? targetFileIdCheck : session.getFolderId());
+                return null;
             }
 
             boolean alreadyAssembled = session.getFinalizedSize() != null
@@ -991,7 +1205,7 @@ public class MultipartUploadService {
                 markSessionStorageGone(session);
                 return new CompletionPrep(null, session.getId(), actorId, null, null, null, null, null, 0L, null,
                         List.of(), false, null, null, null, null,
-                        "Multipart upload session no longer exists in storage.");
+                        "Multipart upload session no longer exists in storage.", recoveryMode);
             }
 
             if (session.getStatus() == MultipartUploadStatus.EXPIRED) {
@@ -999,7 +1213,7 @@ public class MultipartUploadService {
                     alreadyAssembled = true;
                 } else {
                     return new CompletionPrep(null, session.getId(), actorId, null, null, null, null, null, 0L, null,
-                            List.of(), false, null, null, null, null, "Upload session has expired.");
+                            List.of(), false, null, null, null, null, "Upload session has expired.", recoveryMode);
                 }
             } else if ((session.getStatus() == MultipartUploadStatus.INITIATED
                     || session.getStatus() == MultipartUploadStatus.IN_PROGRESS
@@ -1011,7 +1225,7 @@ public class MultipartUploadService {
                 } else {
                     expireSessionEntity(session);
                     return new CompletionPrep(null, session.getId(), actorId, null, null, null, null, null, 0L, null,
-                            List.of(), false, null, null, null, null, "Upload session has expired.");
+                            List.of(), false, null, null, null, null, "Upload session has expired.", recoveryMode);
                 }
             }
 
@@ -1073,9 +1287,19 @@ public class MultipartUploadService {
                     session.getFinalizedChecksum(),
                     session.getFinalizedEtag(),
                     session.getFinalizedVersionId(),
-                    null
+                    null,
+                    recoveryMode
             );
         });
+
+        if (blockedRef.get() != null) {
+            if (!recoveryMode && !outerTx && protectiveModeService != null) {
+                protectiveModeService.recordBlockedOperationAttempt(
+                        blockedAccountRef.get(), actorId, blockedOpRef.get(), blockedResourceRef.get());
+            }
+            throw blockedRef.get();
+        }
+        return result;
     }
 
     @Transactional
@@ -1138,7 +1362,8 @@ public class MultipartUploadService {
             String finalizedChecksum,
             String finalizedEtag,
             String finalizedVersionId,
-            String expiredMsg
+            String expiredMsg,
+            boolean recoveryMode
     ) {
     }
 
@@ -1631,5 +1856,37 @@ public class MultipartUploadService {
         } catch (RuntimeException ex) {
             log.warn("Failed to abort multipart upload {} for key {}", uploadId, s3Key, ex);
         }
+    }
+
+    private <T> T executeInTx(java.util.function.Supplier<T> work) {
+        if (txTemplate == null) {
+            return work.get();
+        }
+        return txTemplate.execute(tx -> work.get());
+    }
+
+    private ProtectiveModeActiveException checkProtectionInTx(Long actorId,
+                                                              Long quotaOwnerId,
+                                                              boolean hasTargetFile,
+                                                              AtomicReference<Long> blockedAccountOut) {
+        if (protectiveModeService == null) {
+            return null;
+        }
+        ProtectedOperation op = hasTargetFile
+                ? ProtectedOperation.UPLOAD_NEW_VERSION
+                : ProtectedOperation.NEW_FILE_UPLOAD;
+        var actorBlocked = protectiveModeService.checkInCurrentTxForUpdate(actorId, op, true);
+        if (actorBlocked.isPresent()) {
+            blockedAccountOut.set(actorId);
+            return actorBlocked.get();
+        }
+        if (hasTargetFile && quotaOwnerId != null && !quotaOwnerId.equals(actorId)) {
+            var ownerBlocked = protectiveModeService.checkInCurrentTxForUpdate(quotaOwnerId, op, false);
+            if (ownerBlocked.isPresent()) {
+                blockedAccountOut.set(quotaOwnerId);
+                return ownerBlocked.get();
+            }
+        }
+        return null;
     }
 }

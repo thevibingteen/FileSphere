@@ -1,19 +1,23 @@
 package com.filesphere.exception;
 
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.ConstraintViolationException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.authentication.BadCredentialsException;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.time.LocalDateTime;
 import java.util.stream.Collectors;
@@ -115,6 +119,63 @@ public class GlobalExceptionHandler {
     @ExceptionHandler({MethodArgumentTypeMismatchException.class, HttpMessageNotReadableException.class})
     public ResponseEntity<ApiError> handleBadParameterOrBody(Exception ex, HttpServletRequest req) {
         return build(HttpStatus.BAD_REQUEST, "Invalid request parameter or body.", req);
+    }
+
+    @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
+    public ResponseEntity<ApiError> handleMethodNotAllowed(HttpRequestMethodNotSupportedException ex, HttpServletRequest req) {
+        return build(HttpStatus.METHOD_NOT_ALLOWED, ex.getMessage(), req);
+    }
+
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ResponseEntity<ApiError> handleNoResourceFound(NoResourceFoundException ex, HttpServletRequest req) {
+        return build(HttpStatus.NOT_FOUND, "Requested endpoint or resource was not found.", req);
+    }
+
+    @ExceptionHandler(ProtectiveModeActiveException.class)
+    public ResponseEntity<ApiError> handleProtectiveModeActive(ProtectiveModeActiveException ex, HttpServletRequest req) {
+        ApiError error = new ApiError(
+                LocalDateTime.now(),
+                HttpStatus.LOCKED.value(),
+                ex.getMessage(),
+                req.getRequestURI(),
+                "PROTECTIVE_MODE_ACTIVE",
+                ex.getRestrictedOperation() != null ? ex.getRestrictedOperation().name() : null,
+                ex.getTriggeringAlertId(),
+                ex.getRiskScoreAtActivation()
+        );
+        return ResponseEntity.status(HttpStatus.LOCKED).body(error);
+    }
+
+    @ExceptionHandler(IntegrityViolationException.class)
+    public ResponseEntity<ApiError> handleIntegrityViolation(IntegrityViolationException ex,
+                                                             HttpServletRequest req,
+                                                             HttpServletResponse res) {
+        if (res != null && !res.isCommitted()) {
+            try {
+                res.reset();
+            } catch (IllegalStateException ignored) {
+                // Ignore if underlying container already committed the stream
+            }
+        }
+        ApiError error = new ApiError(
+                LocalDateTime.now(),
+                ex.getHttpStatus().value(),
+                ex.getMessage(),
+                req.getRequestURI(),
+                ex.getErrorCode(),
+                null,
+                null,
+                null
+        ).withIntegrityContext(
+                ex.getFailureReason() != null ? ex.getFailureReason().name() : null,
+                ex.getFileId(),
+                ex.getCheckpointId(),
+                ex.getExpectedChecksum(),
+                ex.getActualChecksum()
+        );
+        return ResponseEntity.status(ex.getHttpStatus())
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(error);
     }
 
     // Catch-all safety net for anything we didn't anticipate

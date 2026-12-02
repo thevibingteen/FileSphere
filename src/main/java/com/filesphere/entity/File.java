@@ -55,6 +55,19 @@ public class File {
     @Column(nullable = false, length = 64)
     private String checksum;
 
+    @Column(name = "checksum_algorithm", length = 24)
+    private String checksumAlgorithm = "SHA-256";
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "integrity_status", length = 24)
+    private IntegrityStatus integrityStatus = IntegrityStatus.UNVERIFIED;
+
+    @Column(name = "last_verified_at")
+    private java.time.Instant lastVerifiedAt;
+
+    @Column(name = "integrity_message", length = 500)
+    private String integrityMessage;
+
     @ManyToOne(fetch = FetchType.LAZY, optional = false)
     @JoinColumn(name = "owner_id", nullable = false)
     private User owner;
@@ -192,5 +205,37 @@ public class File {
 
     public Long getOptLockVersion() {
         return optLockVersion;
+    }
+
+    public String getChecksumAlgorithm() {
+        return (checksumAlgorithm != null && !checksumAlgorithm.isBlank()) ? checksumAlgorithm : "SHA-256";
+    }
+
+    public void setChecksumAlgorithm(String checksumAlgorithm) {
+        this.checksumAlgorithm = checksumAlgorithm;
+    }
+
+    public IntegrityStatus getIntegrityStatus() {
+        return integrityStatus != null ? integrityStatus : IntegrityStatus.UNVERIFIED;
+    }
+
+    public void setIntegrityStatus(IntegrityStatus integrityStatus) {
+        this.integrityStatus = integrityStatus;
+    }
+
+    public java.time.Instant getLastVerifiedAt() {
+        return lastVerifiedAt;
+    }
+
+    public void setLastVerifiedAt(java.time.Instant lastVerifiedAt) {
+        this.lastVerifiedAt = lastVerifiedAt;
+    }
+
+    public String getIntegrityMessage() {
+        return integrityMessage;
+    }
+
+    public void setIntegrityMessage(String integrityMessage) {
+        this.integrityMessage = integrityMessage;
     }
 }

@@ -22,6 +22,7 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.hamcrest.Matchers.*;
@@ -323,19 +324,22 @@ class Phase4FBulkUploadAndSharingIntegrationTest extends AbstractIntegrationTest
         long linkShareId = ((Number) JsonPath.read(linkRes.getResponse().getContentAsString(), "$.id")).longValue();
 
         // Local encrypted fallback stream
-        when(s3Service.generatePresignedDownloadUrl(anyString(), any(Duration.class), anyString()))
-                .thenThrow(new UnsupportedOperationException("Presigned download links require AWS S3."));
+        when(s3Service.isS3Mode()).thenReturn(false);
         when(s3Service.getObjectStream(anyString())).thenReturn(new ByteArrayInputStream(editedPayload.getBytes(StandardCharsets.UTF_8)));
         mvc.perform(get("/api/shared/links/" + linkToken))
                 .andExpect(status().isOk())
+                .andExpect(header().string("X-FileSphere-Integrity-Status", "VERIFIED"))
                 .andExpect(content().string(editedPayload));
 
-        // S3 presigned 302 redirect mode
-        when(s3Service.generatePresignedDownloadUrl(anyString(), any(Duration.class), anyString()))
-                .thenReturn("https://s3.ap-south-1.amazonaws.com/presigned-test");
+        // S3 mode MUST ALSO stream verified bytes through backend (no unverified 302 presigned redirect)
+        when(s3Service.isS3Mode()).thenReturn(true);
+        when(s3Service.inspectObjectMetadata(anyString())).thenReturn(Optional.empty());
+        when(s3Service.getObjectStream(anyString())).thenReturn(new ByteArrayInputStream(editedPayload.getBytes(StandardCharsets.UTF_8)));
         mvc.perform(get("/api/shared/links/" + linkToken))
-                .andExpect(status().isFound())
-                .andExpect(header().string("Location", "https://s3.ap-south-1.amazonaws.com/presigned-test"));
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-FileSphere-Integrity-Status", "VERIFIED"))
+                .andExpect(content().string(editedPayload));
+        when(s3Service.isS3Mode()).thenReturn(false);
 
         // Revoked link -> 410 Gone
         mvc.perform(delete("/api/shares/" + linkShareId).header("Authorization", alice.bearer()))

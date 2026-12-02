@@ -3,6 +3,7 @@ package com.filesphere.service;
 import com.filesphere.exception.InvalidRequestException;
 import com.filesphere.exception.ResourceNotFoundException;
 import com.filesphere.exception.StorageException;
+import com.filesphere.exception.StoragePreconditionFailedException;
 import com.filesphere.util.FileUtils;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
@@ -66,7 +67,35 @@ public class S3Service {
             String contentType,
             boolean filesphereManaged,
             Instant lastModified,
-            String serverSideEncryption) {
+            String serverSideEncryption,
+            String checksumSha256,
+            String checksumType) {
+        public ObjectInspectionResult(
+                String key,
+                long sizeBytes,
+                String eTag,
+                String versionId,
+                String contentType,
+                boolean filesphereManaged,
+                Instant lastModified,
+                String serverSideEncryption) {
+            this(key, sizeBytes, eTag, versionId, contentType, filesphereManaged,
+                    lastModified, serverSideEncryption, null, null);
+        }
+    }
+
+    /**
+     * Opened storage stream along with observed object identity validators
+     * used to pin follow-up delivery reads against TOCTOU object replacement.
+     */
+    public record PinnedObjectStream(
+            InputStream stream,
+            String eTag,
+            String versionId,
+            long contentLength,
+            String checksumSha256,
+            String checksumType,
+            String localIdentityToken) {
     }
 
     public record CompletedMultipartResult(String versionId, String eTag, long sizeBytes, String checksum) {
@@ -204,6 +233,118 @@ public class S3Service {
             }
         }
         return getLocalDecryptedStream(key);
+    }
+
+    /**
+     * Opens an object stream while capturing storage-level identity metadata
+     * (ETag, real S3 VersionId, native AWS checksum headers, or local encrypted
+     * file size/mtime/GCM-nonce identity token).
+     */
+    public PinnedObjectStream openObjectWithIdentity(String key) {
+        if (isS3Mode()) {
+            try {
+                ResponseInputStream<GetObjectResponse> response = s3Client.getObject(
+                        GetObjectRequest.builder()
+                                .bucket(bucketName)
+                                .key(key)
+                                .checksumMode(ChecksumMode.ENABLED)
+                                .build());
+                return toPinnedObjectStream(response);
+            } catch (SdkException e) {
+                throw translateS3Exception("download object", e);
+            }
+        }
+        return openLocalDecryptedWithIdentity(key);
+    }
+
+    /**
+     * Opens an object stream strictly pinned to a previously verified object identity.
+     * In S3 mode, applies {@code VersionId} (real S3 version IDs only) and/or {@code If-Match}
+     * ({@code ETag}) and validates returned response identity headers fail-closed.
+     */
+    public PinnedObjectStream openPinnedObjectStream(String key,
+                                                     String pinnedVersionId,
+                                                     String pinnedETag,
+                                                     String pinnedLocalIdentity) {
+        if (isS3Mode()) {
+            String expectedVersionId = normalizeRealS3VersionId(pinnedVersionId);
+            String expectedETag = normalizeQuotedEtag(pinnedETag);
+            if (expectedVersionId == null && expectedETag == null) {
+                throw new StoragePreconditionFailedException(
+                        "Refusing unpinned S3 delivery: missing both ETag and VersionId for key " + key + ".");
+            }
+
+            GetObjectRequest.Builder builder = GetObjectRequest.builder()
+                    .bucket(bucketName)
+                    .key(key)
+                    .checksumMode(ChecksumMode.ENABLED);
+            if (expectedVersionId != null) {
+                builder.versionId(expectedVersionId);
+            }
+            if (expectedETag != null) {
+                builder.ifMatch(expectedETag);
+            }
+
+            ResponseInputStream<GetObjectResponse> response;
+            try {
+                response = s3Client.getObject(builder.build());
+            } catch (S3Exception e) {
+                int status = e.statusCode();
+                String code = e.awsErrorDetails() != null && e.awsErrorDetails().errorCode() != null
+                        ? e.awsErrorDetails().errorCode()
+                        : "";
+                if (status == 412
+                        || "PreconditionFailed".equalsIgnoreCase(code)
+                        || "NoSuchVersion".equalsIgnoreCase(code)) {
+                    throw new StoragePreconditionFailedException(
+                            "Backing S3 object identity changed before delivery (HTTP " + status + ").", e);
+                }
+                throw translateS3Exception("download pinned object", e);
+            } catch (SdkException e) {
+                throw translateS3Exception("download pinned object", e);
+            }
+
+            PinnedObjectStream opened = toPinnedObjectStream(response);
+            boolean etagMismatch = expectedETag != null
+                    && (opened.eTag() == null || !expectedETag.equals(opened.eTag()));
+            boolean versionMismatch = expectedVersionId != null
+                    && (opened.versionId() == null || !expectedVersionId.equals(opened.versionId()));
+            if (etagMismatch || versionMismatch) {
+                try {
+                    response.close();
+                } catch (IOException ignored) {
+                }
+                throw new StoragePreconditionFailedException(
+                        "Returned S3 object metadata did not match pinned VersionId/ETag for key " + key + ".");
+            }
+            return opened;
+        }
+
+        String expectedLocal = normalizeBlankToNull(pinnedLocalIdentity);
+        if (expectedLocal == null) {
+            throw new StoragePreconditionFailedException(
+                    "Refusing unpinned local delivery: missing local encrypted object identity for key " + key + ".");
+        }
+        PinnedObjectStream opened = openLocalDecryptedWithIdentity(key);
+        if (!expectedLocal.equals(opened.localIdentityToken())) {
+            try {
+                opened.stream().close();
+            } catch (IOException ignored) {
+            }
+            throw new StoragePreconditionFailedException(
+                    "Local encrypted storage object identity changed between verification and delivery.");
+        }
+        return opened;
+    }
+
+    private PinnedObjectStream toPinnedObjectStream(ResponseInputStream<GetObjectResponse> response) {
+        GetObjectResponse meta = response.response();
+        String actualETag = meta != null ? normalizeQuotedEtag(meta.eTag()) : null;
+        String actualVersionId = meta != null ? normalizeRealS3VersionId(meta.versionId()) : null;
+        long length = (meta != null && meta.contentLength() != null) ? meta.contentLength() : -1L;
+        String sha256 = meta != null ? normalizeBlankToNull(meta.checksumSHA256()) : null;
+        String checksumType = meta != null ? normalizeBlankToNull(meta.checksumTypeAsString()) : null;
+        return new PinnedObjectStream(response, actualETag, actualVersionId, length, sha256, checksumType, null);
     }
 
     public String generatePresignedDownloadUrl(String key, Duration validFor, String downloadFilename) {
@@ -385,6 +526,7 @@ public class S3Service {
                 HeadObjectResponse head = s3Client.headObject(HeadObjectRequest.builder()
                         .bucket(bucketName)
                         .key(key)
+                        .checksumMode(ChecksumMode.ENABLED)
                         .build());
                 long size = head.contentLength() != null ? head.contentLength() : -1L;
                 String eTag = normalizeQuotedEtag(head.eTag());
@@ -398,7 +540,9 @@ public class S3Service {
                         head.contentType(),
                         managed,
                         head.lastModified(),
-                        head.serverSideEncryptionAsString()));
+                        head.serverSideEncryptionAsString(),
+                        head.checksumSHA256(),
+                        head.checksumTypeAsString()));
             } catch (S3Exception e) {
                 if (e.statusCode() == 404) {
                     return Optional.empty();
@@ -582,6 +726,7 @@ public class S3Service {
                     .bucket(bucketName)
                     .key(key)
                     .contentLength((long) content.length)
+                    .checksumAlgorithm(ChecksumAlgorithm.SHA256)
                     .metadata(Map.of("filesphere-managed", "true"));
 
             if (contentType != null && !contentType.isBlank()) {
@@ -693,6 +838,22 @@ public class S3Service {
     private String normalizeQuotedEtag(String raw) {
         String clean = sanitizeEtag(raw);
         return clean.isEmpty() ? null : "\"" + clean + "\"";
+    }
+
+    private String normalizeBlankToNull(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private String normalizeRealS3VersionId(String raw) {
+        String clean = normalizeBlankToNull(raw);
+        if (clean == null || "null".equalsIgnoreCase(clean) || clean.startsWith("local-")) {
+            return null;
+        }
+        return clean;
     }
 
     private StorageException translateS3Exception(String operation, SdkException e) {
@@ -885,10 +1046,16 @@ public class S3Service {
     }
 
     private InputStream getLocalDecryptedStream(String key) {
+        return openLocalDecryptedWithIdentity(key).stream();
+    }
+
+    private PinnedObjectStream openLocalDecryptedWithIdentity(String key) {
         InputStream rawIn = null;
         try {
             Path path = resolveKey(key);
             rawIn = new BufferedInputStream(Files.newInputStream(path));
+            long cipherFileSize = Files.size(path);
+            Instant mtime = Files.getLastModifiedTime(path).toInstant();
             byte[] header = rawIn.readNBytes(MAGIC.length + NONCE_LENGTH);
             if (header.length < MAGIC.length + NONCE_LENGTH
                     || !Arrays.equals(MAGIC, Arrays.copyOfRange(header, 0, MAGIC.length))) {
@@ -898,7 +1065,15 @@ public class S3Service {
             byte[] nonce = Arrays.copyOfRange(header, MAGIC.length, MAGIC.length + NONCE_LENGTH);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, getEncryptionKey(), new GCMParameterSpec(TAG_LENGTH_BITS, nonce));
-            return new CipherInputStream(rawIn, cipher);
+            String identityToken = cipherFileSize + ":" + mtime.getEpochSecond() + "." + mtime.getNano() + ":" + hexLower(nonce);
+            return new PinnedObjectStream(
+                    new CipherInputStream(rawIn, cipher),
+                    null,
+                    "local-existing",
+                    -1L,
+                    null,
+                    null,
+                    identityToken);
         } catch (StorageException e) {
             throw e;
         } catch (Exception e) {

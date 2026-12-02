@@ -5,6 +5,14 @@ if (!isLoggedIn()) {
 const sharedContainer = document.getElementById('shared-container');
 const sharedSummaryEl = document.getElementById('shared-summary');
 const refreshSharedBtn = document.getElementById('refresh-shared-btn');
+const protectionBannerSlot = document.getElementById('protection-banner-slot');
+let sharedProtectionStatus = null;
+
+function isSharedNewVersionBlocked() {
+    if (!sharedProtectionStatus || !sharedProtectionStatus.active) return false;
+    const ops = sharedProtectionStatus.restrictedOperations;
+    return !Array.isArray(ops) || ops.includes('UPLOAD_NEW_VERSION');
+}
 
 function getSharedExtension(filename) {
     if (!filename || !filename.includes('.')) return '';
@@ -52,7 +60,15 @@ async function loadShared() {
     sharedContainer.appendChild(fsEl('div', { className: 'card', text: 'Loading shared files...' }));
 
     try {
-        const response = await authFetch('/api/shared');
+        const [response, protection] = await Promise.all([
+            authFetch('/api/shared'),
+            typeof fsFetchProtectionStatus === 'function' ? fsFetchProtectionStatus() : Promise.resolve(null)
+        ]);
+        sharedProtectionStatus = protection;
+        if (typeof fsRenderProtectionBanner === 'function') {
+            fsRenderProtectionBanner(protectionBannerSlot, sharedProtectionStatus);
+        }
+
         const shares = await response.json();
         if (!response.ok) throw new Error(shares.message || 'Could not load shared files');
 
@@ -86,11 +102,11 @@ async function loadShared() {
             const fileTd = document.createElement('td');
             const cell = fsEl('div', { className: 'file-name-cell' });
             cell.appendChild(fsEl('span', { className: 'file-type-badge ' + meta.cls, text: meta.label }));
-            const fileMetaWrap = fsEl('div');
-            const titleLine = fsEl('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } });
-            titleLine.appendChild(fsEl('span', { className: 'file-title', text: s.fileName }));
+            const fileMetaWrap = fsEl('div', { style: { minWidth: '0', flex: '1' } });
+            const titleLine = fsEl('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: '0' } });
+            titleLine.appendChild(fsEl('span', { className: 'file-title', text: s.fileName, title: s.fileName }));
             if (s.currentVersion) {
-                titleLine.appendChild(fsEl('span', { className: 'badge', text: 'v' + s.currentVersion, style: { marginRight: '0' } }));
+                titleLine.appendChild(fsEl('span', { className: 'badge', text: 'v' + s.currentVersion, style: { marginRight: '0', flexShrink: '0' } }));
             }
             fileMetaWrap.appendChild(titleLine);
             const subParts = [];
@@ -164,6 +180,10 @@ async function loadShared() {
                 });
                 verBtn.appendChild(fsIcon('upload', 14));
                 verBtn.appendChild(fsEl('span', { text: 'New version' }));
+                if (isSharedNewVersionBlocked()) {
+                    verBtn.disabled = true;
+                    verBtn.title = 'Paused while Automatic Protective Mode is active. Review alerts in Security Center.';
+                }
                 actionsWrap.appendChild(verBtn);
             }
 
@@ -190,7 +210,12 @@ async function downloadShared(fileId, filename) {
     try {
         const response = await authFetch('/api/files/' + fileId + '/download');
         if (!response.ok) {
-            showToast('Download failed (the share may have expired or been revoked).', 'error');
+            const errData = await response.json().catch(() => ({}));
+            if (response.status === 409 && errData && errData.message) {
+                showToast('Integrity verification blocked download: ' + errData.message, 'error');
+            } else {
+                showToast((errData && errData.message) || 'Download failed (the share may have expired or been revoked).', 'error');
+            }
             return;
         }
         const blob = await response.blob();
@@ -229,7 +254,12 @@ function uploadNewSharedVersion(fileId, fileName) {
             });
             const data = await res.json().catch(() => ({}));
             if (!res.ok) {
-                showToast(data.message || 'Could not upload new version.', 'error');
+                if (typeof fsIsProtectiveModeError === 'function' && fsIsProtectiveModeError(res.status, data)) {
+                    fsShowProtectionBlockedFeedback(data);
+                    loadShared();
+                } else {
+                    showToast(data.message || 'Could not upload new version.', 'error');
+                }
                 return;
             }
             showToast('Uploaded version ' + data.currentVersion + ' of "' + fileName + '".', 'success');

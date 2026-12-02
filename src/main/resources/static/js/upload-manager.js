@@ -52,6 +52,7 @@
     let isPageUnloading = false;
     let initStarted = false;
     let startupPruned = false;
+    let lastLoadedOwnerId = null;
     let dockRoot = null;
     let pollTimer = null;
     let pumpScheduled = false;
@@ -264,6 +265,12 @@
 
     function formatHttpError(status, parsed, fallbackPrefix) {
         const serverMsg = parsed && parsed.message ? parsed.message : null;
+        if (status === 423 || (parsed && parsed.errorCode === 'PROTECTIVE_MODE_ACTIVE')) {
+            try {
+                window.dispatchEvent(new CustomEvent('fs-protection-blocked', { detail: parsed || {} }));
+            } catch (_) {}
+            return serverMsg || 'Automatic Protective Mode is active. Review alerts in the Security Center to release protection.';
+        }
         if (status === 401) return serverMsg || 'Your session has expired. Please sign in again.';
         if (status === 413) return serverMsg || 'Upload rejected (HTTP 413): file exceeds size limit or storage quota.';
         if (status === 409) return serverMsg || 'This file already exists in your workspace.';
@@ -1658,11 +1665,27 @@
         if (typeof isLoggedIn === 'function' && !isLoggedIn()) return [];
 
         const ownerId = getCurrentOwnerId();
+        if (ownerId == null) {
+            queueItems.clear();
+            itemMemoryFiles.clear();
+            progressState.clear();
+            lastLoadedOwnerId = null;
+            renderAll();
+            return [];
+        }
+        if (lastLoadedOwnerId != null && lastLoadedOwnerId !== ownerId) {
+            queueItems.clear();
+            itemMemoryFiles.clear();
+            progressState.clear();
+            startupPruned = false;
+        }
+        lastLoadedOwnerId = ownerId;
+
         const idbRecords = await idbGetAll();
 
-        // Hydrate queueItems from IDB first for current user so small queued/paused/failed items survive navigation/reload.
+        // Hydrate queueItems from IDB strictly scoped to current authenticated owner so items never leak across accounts.
         for (const rec of idbRecords) {
-            if (rec && rec.queueItemId && (!rec.ownerUserId || rec.ownerUserId === ownerId)) {
+            if (rec && rec.queueItemId && rec.ownerUserId === ownerId) {
                 if (!queueItems.has(rec.queueItemId)) {
                     const restored = { ...rec };
                     if (restored.state === STATES.UPLOADING && !activeRunners.has(restored.queueItemId)) {

@@ -18,6 +18,8 @@ public interface FileRepository extends JpaRepository<File, Long> {
 
     Optional<File> findByS3Key(String s3Key);
 
+    boolean existsByS3Key(String s3Key);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select f from File f where f.id = :id")
     Optional<File> findByIdForUpdate(@Param("id") Long id);

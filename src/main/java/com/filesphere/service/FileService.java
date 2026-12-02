@@ -7,11 +7,14 @@ import com.filesphere.entity.FileVersion;
 import com.filesphere.entity.Folder;
 import com.filesphere.entity.MultipartUploadSession;
 import com.filesphere.entity.MultipartUploadStatus;
+import com.filesphere.entity.ProtectedOperation;
+import com.filesphere.entity.SecurityEventCategory;
 import com.filesphere.entity.SharePermission;
 import com.filesphere.entity.ShareType;
 import com.filesphere.entity.User;
 import com.filesphere.exception.DuplicateFileException;
 import com.filesphere.exception.InvalidRequestException;
+import com.filesphere.exception.ProtectiveModeActiveException;
 import com.filesphere.exception.ResourceNotFoundException;
 import com.filesphere.exception.StorageException;
 import com.filesphere.exception.StorageQuotaExceededException;
@@ -29,9 +32,11 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
@@ -44,6 +49,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 @Service
@@ -60,6 +66,11 @@ public class FileService {
     private final ActivityLogService activityLogService;
     private final MultipartUploadSessionRepository multipartUploadSessionRepository;
     private final MultipartUploadPartRepository multipartUploadPartRepository;
+    private final SecurityBehaviorEventPublisher behaviorEventPublisher;
+    private final TransactionTemplate txTemplate;
+    private final ProtectiveModeService protectiveModeService;
+    private final IntegrityVerificationService verificationService;
+    private final RecoveryService recoveryService;
 
     @Value("${app.upload.max-file-size-mb:25}")
     private long maxFileSizeMb = 25L;
@@ -78,7 +89,56 @@ public class FileService {
                         S3Service s3Service,
                         ActivityLogService activityLogService) {
         this(fileRepository, fileVersionRepository, folderRepository, userRepository,
-                fileShareRepository, s3Service, activityLogService, null, null);
+                fileShareRepository, s3Service, activityLogService, null, null, null, null, null, null, null);
+    }
+
+    public FileService(FileRepository fileRepository,
+                        FileVersionRepository fileVersionRepository,
+                        FolderRepository folderRepository,
+                        UserRepository userRepository,
+                        FileShareRepository fileShareRepository,
+                        S3Service s3Service,
+                        ActivityLogService activityLogService,
+                        MultipartUploadSessionRepository multipartUploadSessionRepository,
+                        MultipartUploadPartRepository multipartUploadPartRepository) {
+        this(fileRepository, fileVersionRepository, folderRepository, userRepository,
+                fileShareRepository, s3Service, activityLogService,
+                multipartUploadSessionRepository, multipartUploadPartRepository, null, null, null, null, null);
+    }
+
+    public FileService(FileRepository fileRepository,
+                        FileVersionRepository fileVersionRepository,
+                        FolderRepository folderRepository,
+                        UserRepository userRepository,
+                        FileShareRepository fileShareRepository,
+                        S3Service s3Service,
+                        ActivityLogService activityLogService,
+                        MultipartUploadSessionRepository multipartUploadSessionRepository,
+                        MultipartUploadPartRepository multipartUploadPartRepository,
+                        SecurityBehaviorEventPublisher behaviorEventPublisher,
+                        PlatformTransactionManager transactionManager) {
+        this(fileRepository, fileVersionRepository, folderRepository, userRepository,
+                fileShareRepository, s3Service, activityLogService,
+                multipartUploadSessionRepository, multipartUploadPartRepository,
+                behaviorEventPublisher, transactionManager, null, null, null);
+    }
+
+    public FileService(FileRepository fileRepository,
+                        FileVersionRepository fileVersionRepository,
+                        FolderRepository folderRepository,
+                        UserRepository userRepository,
+                        FileShareRepository fileShareRepository,
+                        S3Service s3Service,
+                        ActivityLogService activityLogService,
+                        MultipartUploadSessionRepository multipartUploadSessionRepository,
+                        MultipartUploadPartRepository multipartUploadPartRepository,
+                        SecurityBehaviorEventPublisher behaviorEventPublisher,
+                        PlatformTransactionManager transactionManager,
+                        ProtectiveModeService protectiveModeService) {
+        this(fileRepository, fileVersionRepository, folderRepository, userRepository,
+                fileShareRepository, s3Service, activityLogService,
+                multipartUploadSessionRepository, multipartUploadPartRepository,
+                behaviorEventPublisher, transactionManager, protectiveModeService, null, null);
     }
 
     @Autowired
@@ -90,7 +150,12 @@ public class FileService {
                         S3Service s3Service,
                         ActivityLogService activityLogService,
                         MultipartUploadSessionRepository multipartUploadSessionRepository,
-                        MultipartUploadPartRepository multipartUploadPartRepository) {
+                        MultipartUploadPartRepository multipartUploadPartRepository,
+                        SecurityBehaviorEventPublisher behaviorEventPublisher,
+                        PlatformTransactionManager transactionManager,
+                        ProtectiveModeService protectiveModeService,
+                        IntegrityVerificationService verificationService,
+                        RecoveryService recoveryService) {
         this.fileRepository = fileRepository;
         this.fileVersionRepository = fileVersionRepository;
         this.folderRepository = folderRepository;
@@ -100,81 +165,133 @@ public class FileService {
         this.activityLogService = activityLogService;
         this.multipartUploadSessionRepository = multipartUploadSessionRepository;
         this.multipartUploadPartRepository = multipartUploadPartRepository;
+        this.behaviorEventPublisher = behaviorEventPublisher;
+        this.txTemplate = transactionManager != null ? new TransactionTemplate(transactionManager) : null;
+        this.protectiveModeService = protectiveModeService;
+        this.verificationService = verificationService;
+        this.recoveryService = recoveryService;
     }
 
-    @Transactional
     public FileResponse uploadFile(Long ownerId, MultipartFile multipartFile, Long folderId) {
-        User owner = lockOwner(ownerId);
+        boolean outerTx = TransactionSynchronizationManager.isActualTransactionActive();
 
-        Folder folder = null;
-        if (folderId != null) {
-            // Ownership-checked active folder lookup -- a user can't upload into
-            // someone else's folder or a deleted folder.
-            folder = folderRepository.findByIdAndOwnerIdAndDeletedFalse(folderId, ownerId)
-                    .orElseThrow(() -> new ResourceNotFoundException("Folder not found"));
-        }
+        AtomicReference<SecurityBehaviorSignal> pendingSignal = new AtomicReference<>();
+        AtomicReference<ProtectiveModeActiveException> blockedRef = new AtomicReference<>();
+        AtomicReference<Long> versionIdRef = new AtomicReference<>();
 
-        validateUploadedFile(multipartFile);
+        FileResponse response = executeInTx(() -> {
+            User owner = lockOwner(ownerId);
 
-        byte[] content;
-        try {
-            content = multipartFile.getBytes();
-        } catch (IOException e) {
-            throw new InvalidRequestException("Could not read the uploaded file. Please try again.");
-        }
-
-        String checksum = FileUtils.sha256Hex(content);
-
-        // DUPLICATE DETECTION: compare the SHA-256 hash against this
-        // user's other active files before uploading to storage.
-        fileRepository.findFirstByOwnerIdAndChecksumAndDeletedFalse(ownerId, checksum)
-                .ifPresent(existing -> {
-                    throw new DuplicateFileException("This file already exists.");
-                });
-
-        assertWithinQuota(owner, multipartFile.getSize());
-
-        String safeName = FileUtils.sanitizeFilename(multipartFile.getOriginalFilename());
-        String s3Key = FileUtils.buildS3Key(ownerId, folderId, safeName);
-        String normalizedContentType = FileUtils.resolveSafeContentType(
-                multipartFile.getOriginalFilename(), multipartFile.getContentType());
-
-        String s3VersionId = s3Service.uploadObject(s3Key, content, normalizedContentType);
-        boolean syncRegistered = registerRollbackDelete(s3Key);
-
-        try {
-            com.filesphere.entity.File file = new com.filesphere.entity.File();
-            file.setOriginalName(FileUtils.cleanDisplayName(multipartFile.getOriginalFilename()));
-            file.setS3Key(s3Key);
-            file.setContentType(normalizedContentType);
-            file.setSize(multipartFile.getSize());
-            file.setChecksum(checksum);
-            file.setOwner(owner);
-            file.setFolder(folder);
-            file.setCurrentVersion(1);
-
-            com.filesphere.entity.File saved = fileRepository.save(file);
-
-            // Every file's history starts with a version 1 row.
-            FileVersion firstVersion = new FileVersion();
-            firstVersion.setFile(saved);
-            firstVersion.setVersionNumber(1);
-            firstVersion.setS3Key(s3Key);
-            firstVersion.setS3VersionId(s3VersionId);
-            firstVersion.setContentType(normalizedContentType);
-            firstVersion.setSize(saved.getSize());
-            firstVersion.setChecksum(checksum);
-            fileVersionRepository.saveAndFlush(firstVersion);
-
-            activityLogService.log(owner, ActivityAction.UPLOAD, "Uploaded " + saved.getOriginalName());
-
-            return FileResponse.from(saved);
-        } catch (RuntimeException ex) {
-            if (!syncRegistered) {
-                safeDeleteObject(s3Key);
+            if (protectiveModeService != null) {
+                var blocked = protectiveModeService.checkInCurrentTxForUpdate(
+                        ownerId, ProtectedOperation.NEW_FILE_UPLOAD, true);
+                if (blocked.isPresent()) {
+                    blockedRef.set(blocked.get());
+                    return null;
+                }
             }
-            throw ex;
+
+            Folder folder = null;
+            if (folderId != null) {
+                // Ownership-checked active folder lookup -- a user can't upload into
+                // someone else's folder or a deleted folder.
+                folder = folderRepository.findByIdAndOwnerIdAndDeletedFalse(folderId, ownerId)
+                        .orElseThrow(() -> new ResourceNotFoundException("Folder not found"));
+            }
+
+            validateUploadedFile(multipartFile);
+
+            byte[] content;
+            try {
+                content = multipartFile.getBytes();
+            } catch (IOException e) {
+                throw new InvalidRequestException("Could not read the uploaded file. Please try again.");
+            }
+
+            String checksum = FileUtils.sha256Hex(content);
+
+            // DUPLICATE DETECTION: compare the SHA-256 hash against this
+            // user's other active files before uploading to storage.
+            fileRepository.findFirstByOwnerIdAndChecksumAndDeletedFalse(ownerId, checksum)
+                    .ifPresent(existing -> {
+                        throw new DuplicateFileException("This file already exists.");
+                    });
+
+            assertWithinQuota(owner, multipartFile.getSize());
+
+            String safeName = FileUtils.sanitizeFilename(multipartFile.getOriginalFilename());
+            String s3Key = FileUtils.buildS3Key(ownerId, folderId, safeName);
+            String normalizedContentType = FileUtils.resolveSafeContentType(
+                    multipartFile.getOriginalFilename(), multipartFile.getContentType());
+
+            String s3VersionId = s3Service.uploadObject(s3Key, content, normalizedContentType);
+            boolean syncRegistered = registerRollbackDelete(s3Key);
+            java.time.Instant now = java.time.Instant.now();
+
+            try {
+                com.filesphere.entity.File file = new com.filesphere.entity.File();
+                file.setOriginalName(FileUtils.cleanDisplayName(multipartFile.getOriginalFilename()));
+                file.setS3Key(s3Key);
+                file.setContentType(normalizedContentType);
+                file.setSize(multipartFile.getSize());
+                file.setChecksum(checksum);
+                file.setChecksumAlgorithm("SHA-256");
+                file.setIntegrityStatus(com.filesphere.entity.IntegrityStatus.VERIFIED);
+                file.setLastVerifiedAt(now);
+                file.setIntegrityMessage("SHA-256 verified on upload commit.");
+                file.setOwner(owner);
+                file.setFolder(folder);
+                file.setCurrentVersion(1);
+
+                com.filesphere.entity.File saved = fileRepository.save(file);
+
+                // Every file's history starts with a version 1 row.
+                FileVersion firstVersion = new FileVersion();
+                firstVersion.setFile(saved);
+                firstVersion.setVersionNumber(1);
+                firstVersion.setS3Key(s3Key);
+                firstVersion.setS3VersionId(s3VersionId);
+                firstVersion.setContentType(normalizedContentType);
+                firstVersion.setSize(saved.getSize());
+                firstVersion.setChecksum(checksum);
+                firstVersion.setChecksumAlgorithm("SHA-256");
+                firstVersion.setIntegrityStatus(com.filesphere.entity.IntegrityStatus.VERIFIED);
+                firstVersion.setLastVerifiedAt(now);
+                firstVersion.setIntegrityMessage("SHA-256 verified on upload commit.");
+                FileVersion savedVersion = fileVersionRepository.saveAndFlush(firstVersion);
+                versionIdRef.set(savedVersion.getId());
+
+                activityLogService.log(owner, ActivityAction.UPLOAD, "Uploaded " + saved.getOriginalName());
+                recordSignalForDispatch(
+                        outerTx,
+                        pendingSignal,
+                        "UPLOAD:FILE:" + saved.getId(),
+                        owner.getId(),
+                        owner.getId(),
+                        SecurityEventCategory.FILE_UPLOAD_COMPLETED,
+                        saved.getId(),
+                        saved.getSize() != null ? saved.getSize() : 0L);
+
+                return FileResponse.from(saved);
+            } catch (RuntimeException ex) {
+                if (!syncRegistered) {
+                    safeDeleteObject(s3Key);
+                }
+                throw ex;
+            }
+        });
+
+        if (blockedRef.get() != null) {
+            if (!outerTx && protectiveModeService != null) {
+                protectiveModeService.recordBlockedOperationAttempt(
+                        ownerId, ownerId, ProtectedOperation.NEW_FILE_UPLOAD, folderId);
+            }
+            throw blockedRef.get();
         }
+
+        dispatchOutsideTx(outerTx, pendingSignal);
+        scheduleCheckpointEvaluation(outerTx, ownerId, response != null ? response.getId() : null, versionIdRef.get(), "DIRECT_UPLOAD");
+        return response;
     }
 
     /**
@@ -350,25 +467,87 @@ public class FileService {
         return file;
     }
 
-    @Transactional
     public InputStream downloadFile(Long fileId, Long requestingUserId) {
-        com.filesphere.entity.File file = getAccessibleFile(fileId, requestingUserId);
-        User actor = userRepository.findById(requestingUserId)
-                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+        com.filesphere.entity.File file = executeInTx(() -> {
+            com.filesphere.entity.File accessible = getAccessibleFile(fileId, requestingUserId);
+            if (verificationService != null) {
+                verificationService.assertReadableForDownload(accessible, null);
+            }
+            if (accessible.getOwner() != null) {
+                accessible.getOwner().getId();
+            }
+            userRepository.findById(requestingUserId)
+                    .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+            return accessible;
+        });
 
-        activityLogService.log(actor, ActivityAction.DOWNLOAD, "Downloaded " + file.getOriginalName());
-        return s3Service.getObjectStream(file.getS3Key());
+        InputStream stream = (verificationService != null)
+                ? verificationService.openVerifyingDownloadStream(file, null, requestingUserId, "DOWNLOAD")
+                : s3Service.getObjectStream(file.getS3Key());
+
+        try {
+            executeInTx(() -> {
+                User actor = userRepository.findById(requestingUserId)
+                        .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+                activityLogService.log(actor, ActivityAction.DOWNLOAD, "Downloaded " + file.getOriginalName());
+                return null;
+            });
+            return stream;
+        } catch (RuntimeException ex) {
+            try { stream.close(); } catch (Exception ignored) {}
+            throw ex;
+        }
     }
 
-    @Transactional
     public void trashFile(Long fileId, Long ownerId) {
-        com.filesphere.entity.File file = getOwnedFile(fileId, ownerId);
+        boolean outerTx = TransactionSynchronizationManager.isActualTransactionActive();
 
-        file.setDeleted(true);
-        file.setDeletedAt(LocalDateTime.now());
-        fileRepository.save(file);
+        AtomicReference<SecurityBehaviorSignal> pendingSignal = new AtomicReference<>();
+        AtomicReference<ProtectiveModeActiveException> blockedRef = new AtomicReference<>();
 
-        activityLogService.log(file.getOwner(), ActivityAction.DELETE, "Moved " + file.getOriginalName() + " to Trash");
+        executeInTx(() -> {
+            com.filesphere.entity.File file = getOwnedFile(fileId, ownerId);
+            if (protectiveModeService != null) {
+                var blocked = protectiveModeService.checkInCurrentTxForUpdate(
+                        ownerId, ProtectedOperation.MOVE_TO_TRASH, true);
+                if (blocked.isPresent()) {
+                    blockedRef.set(blocked.get());
+                    return null;
+                }
+            }
+            long optVersion = file.getOptLockVersion() != null ? file.getOptLockVersion() : 0L;
+            long size = file.getSize() != null ? file.getSize() : 0L;
+
+            file.setDeleted(true);
+            file.setDeletedAt(LocalDateTime.now());
+            fileRepository.save(file);
+
+            if (recoveryService != null) {
+                recoveryService.markSourceFileDeletedState(ownerId, file.getId(), true);
+            }
+
+            activityLogService.log(file.getOwner(), ActivityAction.DELETE, "Moved " + file.getOriginalName() + " to Trash");
+            recordSignalForDispatch(
+                    outerTx,
+                    pendingSignal,
+                    "TRASH:FILE:" + file.getId() + ":V" + optVersion,
+                    ownerId,
+                    file.getOwner().getId(),
+                    SecurityEventCategory.FILE_DELETED_OR_TRASHED,
+                    file.getId(),
+                    size);
+            return null;
+        });
+
+        if (blockedRef.get() != null) {
+            if (!outerTx && protectiveModeService != null) {
+                protectiveModeService.recordBlockedOperationAttempt(
+                        ownerId, ownerId, ProtectedOperation.MOVE_TO_TRASH, fileId);
+            }
+            throw blockedRef.get();
+        }
+
+        dispatchOutsideTx(outerTx, pendingSignal);
     }
 
     @Transactional(readOnly = true)
@@ -400,68 +579,116 @@ public class FileService {
         file.setDeletedAt(null);
         com.filesphere.entity.File saved = fileRepository.save(file);
 
+        if (recoveryService != null) {
+            recoveryService.markSourceFileDeletedState(ownerId, saved.getId(), false);
+        }
+
         activityLogService.log(file.getOwner(), ActivityAction.RESTORE, "Restored " + file.getOriginalName() + " from Trash");
         return FileResponse.from(saved);
     }
 
     /**
      * Permanently deletes a trashed file: removes sharing records, version history,
-     * and the file row inside the database transaction, then deletes all stored
-     * objects after commit so DB errors never prematurely delete storage and
-     * storage failures are surfaced rather than silently ignored.
+     * and the file row inside the database transaction, then deletes stored
+     * objects after commit ONLY when they are not protected by retained recovery checkpoints.
      */
-    @Transactional
     public void permanentlyDeleteFile(Long fileId, Long ownerId) {
-        com.filesphere.entity.File file = getOwnedFileAnyState(fileId, ownerId);
+        boolean outerTx = TransactionSynchronizationManager.isActualTransactionActive();
 
-        if (!file.isDeleted()) {
-            throw new InvalidRequestException("Move the file to Trash before permanently deleting it.");
-        }
+        AtomicReference<SecurityBehaviorSignal> pendingSignal = new AtomicReference<>();
+        AtomicReference<ProtectiveModeActiveException> blockedRef = new AtomicReference<>();
 
-        List<FileVersion> versions = fileVersionRepository.findByFileIdOrderByVersionNumberDesc(fileId);
-        List<FileShare> shares = fileShareRepository.findByFileId(fileId);
+        executeInTx(() -> {
+            com.filesphere.entity.File file = getOwnedFileAnyState(fileId, ownerId);
 
-        Set<String> allS3Keys = new HashSet<>();
-        allS3Keys.add(file.getS3Key());
-        versions.forEach(v -> allS3Keys.add(v.getS3Key()));
-
-        User owner = file.getOwner();
-        String originalName = file.getOriginalName();
-
-        if (multipartUploadSessionRepository != null) {
-            List<MultipartUploadSession> targetSessions = multipartUploadSessionRepository.findByTargetFileId(fileId);
-            for (MultipartUploadSession session : targetSessions) {
-                if (session.isReservedBytesActive()
-                        && (session.getStatus() == MultipartUploadStatus.INITIATED
-                            || session.getStatus() == MultipartUploadStatus.IN_PROGRESS)) {
-                    allS3Keys.add(session.getS3Key());
-                    try {
-                        s3Service.abortMultipartUpload(session.getS3Key(), session.getS3UploadId());
-                    } catch (RuntimeException ex) {
-                        log.warn("Failed to abort in-progress version upload {} during file permanent deletion",
-                                session.getSessionId(), ex);
-                    }
-                    session.setStatus(MultipartUploadStatus.ABORTED);
-                    session.setReservedBytesActive(false);
+            if (protectiveModeService != null) {
+                var blocked = protectiveModeService.checkInCurrentTxForUpdate(
+                        ownerId, ProtectedOperation.PERMANENT_DELETE, true);
+                if (blocked.isPresent()) {
+                    blockedRef.set(blocked.get());
+                    return null;
                 }
-                if (multipartUploadPartRepository != null) {
-                    multipartUploadPartRepository.deleteBySessionId(session.getId());
-                }
-                multipartUploadSessionRepository.delete(session);
             }
-        }
-        if (!shares.isEmpty()) {
-            fileShareRepository.deleteAll(shares);
-        }
-        if (!versions.isEmpty()) {
-            fileVersionRepository.deleteAll(versions);
-        }
-        fileRepository.delete(file);
-        fileRepository.flush();
 
-        activityLogService.log(owner, ActivityAction.PERMANENT_DELETE, "Permanently deleted " + originalName);
+            if (!file.isDeleted()) {
+                throw new InvalidRequestException("Move the file to Trash before permanently deleting it.");
+            }
 
-        deleteObjectsAfterCommit(allS3Keys);
+            List<FileVersion> versions = fileVersionRepository.findByFileIdOrderByVersionNumberDesc(fileId);
+            List<FileShare> shares = fileShareRepository.findByFileId(fileId);
+
+            Set<String> allS3Keys = new HashSet<>();
+            allS3Keys.add(file.getS3Key());
+            versions.forEach(v -> allS3Keys.add(v.getS3Key()));
+
+            User owner = file.getOwner();
+            String originalName = file.getOriginalName();
+            long deletedFileSize = file.getSize() != null ? file.getSize() : 0L;
+
+            if (recoveryService != null) {
+                recoveryService.markSourceFileDeletedState(ownerId, fileId, true);
+            }
+
+            if (multipartUploadSessionRepository != null) {
+                List<MultipartUploadSession> targetSessions = multipartUploadSessionRepository.findByTargetFileId(fileId);
+                for (MultipartUploadSession session : targetSessions) {
+                    if (session.isReservedBytesActive()
+                            && (session.getStatus() == MultipartUploadStatus.INITIATED
+                                || session.getStatus() == MultipartUploadStatus.IN_PROGRESS)) {
+                        allS3Keys.add(session.getS3Key());
+                        try {
+                            s3Service.abortMultipartUpload(session.getS3Key(), session.getS3UploadId());
+                        } catch (RuntimeException ex) {
+                            log.warn("Failed to abort in-progress version upload {} during file permanent deletion",
+                                    session.getSessionId(), ex);
+                        }
+                        session.setStatus(MultipartUploadStatus.ABORTED);
+                        session.setReservedBytesActive(false);
+                    }
+                    if (multipartUploadPartRepository != null) {
+                        multipartUploadPartRepository.deleteBySessionId(session.getId());
+                    }
+                    multipartUploadSessionRepository.delete(session);
+                }
+            }
+            if (!shares.isEmpty()) {
+                fileShareRepository.deleteAll(shares);
+            }
+            if (!versions.isEmpty()) {
+                fileVersionRepository.deleteAll(versions);
+            }
+            fileRepository.delete(file);
+            fileRepository.flush();
+
+            activityLogService.log(owner, ActivityAction.PERMANENT_DELETE, "Permanently deleted " + originalName);
+            recordSignalForDispatch(
+                    outerTx,
+                    pendingSignal,
+                    "PERM_DELETE:FILE:" + fileId,
+                    ownerId,
+                    owner.getId(),
+                    SecurityEventCategory.FILE_DELETED_OR_TRASHED,
+                    fileId,
+                    deletedFileSize);
+
+            Collection<String> keysToDelete = (recoveryService != null)
+                    ? recoveryService.filterDeletableStorageKeys(allS3Keys)
+                    : allS3Keys;
+            if (!keysToDelete.isEmpty()) {
+                deleteObjectsAfterCommit(keysToDelete);
+            }
+            return null;
+        });
+
+        if (blockedRef.get() != null) {
+            if (!outerTx && protectiveModeService != null) {
+                protectiveModeService.recordBlockedOperationAttempt(
+                        ownerId, ownerId, ProtectedOperation.PERMANENT_DELETE, fileId);
+            }
+            throw blockedRef.get();
+        }
+
+        dispatchOutsideTx(outerTx, pendingSignal);
     }
 
     private com.filesphere.entity.File getOwnedFileAnyState(Long fileId, Long ownerId) {
@@ -596,5 +823,61 @@ public class FileService {
         if (file.getSize() > maxBytes) {
             throw new InvalidRequestException("File exceeds the maximum allowed size of " + maxFileSizeMb + " MB.");
         }
+    }
+
+    private <T> T executeInTx(java.util.function.Supplier<T> work) {
+        if (txTemplate == null) {
+            return work.get();
+        }
+        return txTemplate.execute(tx -> work.get());
+    }
+
+    private void recordSignalForDispatch(boolean outerTxActive,
+                                         AtomicReference<SecurityBehaviorSignal> pendingSignal,
+                                         String eventKey,
+                                         Long actorUserId,
+                                         Long fileOwnerUserId,
+                                         SecurityEventCategory category,
+                                         Long resourceId,
+                                         long sizeBytes) {
+        if (behaviorEventPublisher == null) {
+            return;
+        }
+        SecurityBehaviorSignal signal = behaviorEventPublisher.buildValidatedSignal(
+                eventKey, actorUserId, fileOwnerUserId, category, resourceId, sizeBytes, false);
+        if (signal == null) {
+            return;
+        }
+        if (outerTxActive) {
+            behaviorEventPublisher.publishPreparedSignal(signal);
+        } else {
+            pendingSignal.set(signal);
+        }
+    }
+
+    private void dispatchOutsideTx(boolean outerTxActive, AtomicReference<SecurityBehaviorSignal> pendingSignal) {
+        if (!outerTxActive && pendingSignal.get() != null && behaviorEventPublisher != null) {
+            behaviorEventPublisher.publishPreparedSignal(pendingSignal.get());
+        }
+    }
+
+    void scheduleCheckpointEvaluation(boolean outerTxActive,
+                                      Long ownerId,
+                                      Long fileId,
+                                      Long fileVersionId,
+                                      String provenance) {
+        if (recoveryService == null || ownerId == null || fileId == null) {
+            return;
+        }
+        if (outerTxActive && TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    recoveryService.evaluateAndCreateCheckpoint(ownerId, fileId, fileVersionId, provenance);
+                }
+            });
+            return;
+        }
+        recoveryService.evaluateAndCreateCheckpoint(ownerId, fileId, fileVersionId, provenance);
     }
 }

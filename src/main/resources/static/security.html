@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FileSphere - Security Monitoring</title>
+    <link rel="icon" href="favicon.ico" type="image/x-icon" />
+    <link rel="stylesheet" href="css/style.css" />
+    <link rel="stylesheet" href="css/app.css" />
+</head>
+<body>
+    <div class="app-layout">
+        <div id="sidebar" class="sidebar"></div>
+        <main class="main-column">
+            <div class="page-content">
+                <div class="page-header">
+                    <div>
+                        <h1>Security Center</h1>
+                        <p class="page-subtitle">Real-time behaviour-based ransomware detection posture, risk scoring, and alert triage.</p>
+                    </div>
+                    <div class="page-header-actions">
+                        <a href="recovery.html" class="btn-secondary">Recovery Center</a>
+                        <a href="dashboard.html" class="btn-secondary">Back to Dashboard</a>
+                    </div>
+                </div>
+
+                <section id="security-monitoring-section" class="card security-panel" aria-live="polite"></section>
+            </div>
+        </main>
+    </div>
+
+    <script src="js/auth.js"></script>
+    <script src="js/upload-manager.js"></script>
+    <script src="js/nav.js"></script>
+    <script src="js/toast.js"></script>
+    <script src="js/security-monitor.js"></script>
+    <script>
+        if (!isLoggedIn()) {
+            window.location.href = 'login.html';
+        } else {
+            renderSidebar('security');
+            FileSphereSecurityMonitor.mount({
+                containerId: 'security-monitoring-section',
+                pageSize: 10,
+                compact: false
+            });
+        }
+    </script>
+</body>
+</html>

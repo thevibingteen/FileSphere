@@ -114,8 +114,11 @@ public class FileController {
     // Auth required: Yes. Authorization: only the owner may move it.
     @PutMapping("/{id}/move")
     public ResponseEntity<FileResponse> move(@PathVariable Long id,
-                                              @RequestBody MoveFileRequest request,
+                                              @RequestBody(required = false) MoveFileRequest request,
                                               @AuthenticationPrincipal CustomUserDetails principal) {
+        if (request == null) {
+            throw new com.filesphere.exception.InvalidRequestException("Move request body is required.");
+        }
         return ResponseEntity.ok(fileService.moveFile(id, principal.getId(), request.getFolderId()));
     }
 
@@ -164,6 +167,34 @@ public class FileController {
     public ResponseEntity<List<FileVersionResponse>> listVersions(@PathVariable Long id,
                                                                     @AuthenticationPrincipal CustomUserDetails principal) {
         return ResponseEntity.ok(fileVersionService.listVersions(id, principal.getId()));
+    }
+
+    // GET /api/files/{id}/versions/{versionId}/download
+    // Auth required: Yes. Streams historical version bytes through SHA-256 verification.
+    @GetMapping("/{id}/versions/{versionId}/download")
+    public ResponseEntity<InputStreamResource> downloadVersion(@PathVariable Long id,
+                                                                 @PathVariable Long versionId,
+                                                                 @AuthenticationPrincipal CustomUserDetails principal) {
+        FileVersionService.VersionDownload download =
+                fileVersionService.downloadVersion(id, versionId, principal.getId());
+
+        MediaType mediaType = MediaType.APPLICATION_OCTET_STREAM;
+        if (download.contentType() != null) {
+            try {
+                mediaType = MediaType.parseMediaType(download.contentType());
+            } catch (InvalidMediaTypeException ignored) {
+                // Fall back to octet-stream when stored media type cannot be parsed.
+            }
+        }
+
+        return ResponseEntity.ok()
+                .contentType(mediaType)
+                .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
+                        .filename(download.fileName(), StandardCharsets.UTF_8).build().toString())
+                .header("X-Content-Type-Options", "nosniff")
+                .header("X-FileSphere-Version", String.valueOf(download.versionNumber()))
+                .contentLength(download.sizeBytes())
+                .body(new InputStreamResource(download.stream()));
     }
 
     // POST /api/files/{id}/versions/{versionId}/restore

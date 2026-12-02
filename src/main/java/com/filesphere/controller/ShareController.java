@@ -17,7 +17,6 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
@@ -95,33 +94,28 @@ public class ShareController {
 
     // GET /api/shared/links/{token}
     // Auth required: NO -- validates unrevoked, unexpired, non-deleted target file every time.
-    // In S3 mode redirects (302) to a short-lived S3 presigned URL; in local dev mode streams
-    // the decrypted attachment directly so public share links work seamlessly in both modes.
+    // Always streams verified bytes through the backend SHA-256 verification pipeline in both
+    // S3 and local-storage modes (never bypasses verification via raw S3 presigned redirects).
     @GetMapping("/api/shared/links/{token}")
-    public ResponseEntity<?> openShareLink(@PathVariable String token) {
-        try {
-            Map<String, Object> result = fileShareService.resolveShareLink(token);
-            String downloadUrl = (String) result.get("downloadUrl");
-            return ResponseEntity.status(HttpStatus.FOUND)
-                    .location(URI.create(downloadUrl))
-                    .build();
-        } catch (UnsupportedOperationException localModeFallback) {
-            FileShareService.ResolvedShareStream localStream = fileShareService.openShareLinkStream(token);
-            MediaType mediaType = MediaType.APPLICATION_OCTET_STREAM;
-            if (localStream.contentType() != null) {
-                try {
-                    mediaType = MediaType.parseMediaType(localStream.contentType());
-                } catch (InvalidMediaTypeException ignored) {
-                    // Use default binary stream media type.
-                }
+    public ResponseEntity<InputStreamResource> openShareLink(@PathVariable String token) {
+        FileShareService.ResolvedShareStream verifiedStream = fileShareService.openShareLinkStream(token);
+        MediaType mediaType = MediaType.APPLICATION_OCTET_STREAM;
+        if (verifiedStream.contentType() != null) {
+            try {
+                mediaType = MediaType.parseMediaType(verifiedStream.contentType());
+            } catch (InvalidMediaTypeException ignored) {
+                // Use default binary stream media type.
             }
-            return ResponseEntity.ok()
-                    .contentType(mediaType)
-                    .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
-                            .filename(localStream.fileName(), StandardCharsets.UTF_8).build().toString())
-                    .header("X-Content-Type-Options", "nosniff")
-                    .contentLength(localStream.sizeBytes())
-                    .body(new InputStreamResource(localStream.stream()));
         }
+        return ResponseEntity.ok()
+                .contentType(mediaType)
+                .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
+                        .filename(verifiedStream.fileName(), StandardCharsets.UTF_8).build().toString())
+                .header("X-Content-Type-Options", "nosniff")
+                .header("X-FileSphere-Integrity-Status", verifiedStream.integrityStatus() != null
+                        ? verifiedStream.integrityStatus().name()
+                        : "UNVERIFIED")
+                .contentLength(verifiedStream.sizeBytes())
+                .body(new InputStreamResource(verifiedStream.stream()));
     }
 }

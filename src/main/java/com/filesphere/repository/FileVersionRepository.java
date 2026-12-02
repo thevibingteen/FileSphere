@@ -12,4 +12,8 @@ public interface FileVersionRepository extends JpaRepository<FileVersion, Long> 
     List<FileVersion> findByFileIdOrderByVersionNumberDesc(Long fileId);
 
     Optional<FileVersion> findByFileIdAndS3Key(Long fileId, String s3Key);
+
+    List<FileVersion> findByS3Key(String s3Key);
+
+    boolean existsByS3Key(String s3Key);
 }

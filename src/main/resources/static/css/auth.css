@@ -1,20 +1,22 @@
+/* =========================================================================
+   FileSphere Enterprise Authentication Screens
+   ========================================================================= */
+
 .auth-shell {
     min-height: 100vh;
     display: grid;
-    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1.02fr) minmax(0, 1fr);
 }
 
 .auth-visual {
     position: relative;
-    padding: 40px 48px;
+    padding: 36px 44px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    background:
-        radial-gradient(640px 420px at 20% 15%, rgba(100, 124, 255, 0.2), transparent 65%),
-        radial-gradient(520px 380px at 85% 85%, rgba(67, 201, 213, 0.14), transparent 65%),
-        linear-gradient(160deg, #0D1428 0%, #090E1D 100%);
-    border-right: 1px solid var(--border-subtle);
+    background-color: var(--nav-navy);
+    border-right: 1px solid var(--nav-navy-border);
+    color: var(--nav-text);
     overflow: hidden;
 }
 
@@ -25,22 +27,38 @@
     gap: 16px;
 }
 
+.auth-visual .logo {
+    color: #FFFFFF;
+}
+
+.auth-visual .btn-ghost {
+    color: var(--nav-text);
+}
+
+.auth-visual .btn-ghost:hover:not(:disabled) {
+    color: #FFFFFF;
+    background-color: var(--nav-navy-surface);
+}
+
 .auth-illustration-wrap {
     margin: 28px 0;
     max-width: 460px;
 }
 
 .auth-illustration-wrap h2 {
-    font-size: 28px;
+    font-size: 26px;
     font-weight: 700;
     letter-spacing: -0.02em;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
+    color: #FFFFFF;
+    line-height: 1.2;
 }
 
 .auth-illustration-wrap p {
-    color: var(--text-muted);
-    font-size: 15px;
-    margin-bottom: 24px;
+    color: var(--nav-muted);
+    font-size: 14.5px;
+    line-height: 1.55;
+    margin-bottom: 22px;
 }
 
 .auth-graphic {
@@ -48,19 +66,18 @@
     max-width: 420px;
     height: auto;
     display: block;
-    border-radius: 16px;
-    border: 1px solid var(--border-subtle);
-    background: rgba(17, 26, 46, 0.68);
-    padding: 16px;
-    box-shadow: var(--shadow-md);
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--nav-navy-border);
+    background-color: var(--nav-navy-surface);
+    padding: 12px;
 }
 
 .auth-trust-list {
     display: flex;
     flex-direction: column;
     gap: 10px;
-    font-size: 13.5px;
-    color: var(--text-muted);
+    font-size: 13px;
+    color: var(--nav-text);
 }
 
 .auth-trust-item {
@@ -70,10 +87,11 @@
 }
 
 .auth-trust-dot {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
-    background: var(--accent-secondary);
+    background-color: var(--success);
+    border: 1px solid rgba(255, 255, 255, 0.35);
     flex-shrink: 0;
 }
 
@@ -83,6 +101,7 @@
     justify-content: center;
     align-items: center;
     padding: 36px 24px;
+    background-color: var(--bg-canvas);
 }
 
 .auth-mobile-header {
@@ -97,23 +116,23 @@
 .auth-container {
     width: 100%;
     max-width: 430px;
-    background: var(--surface-2);
-    backdrop-filter: blur(14px);
+    background-color: var(--surface-1);
     border: 1px solid var(--border-subtle);
-    padding: 34px 32px;
-    border-radius: 18px;
-    box-shadow: var(--shadow-md);
+    padding: 32px 30px;
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-sm);
 }
 
 .auth-container h1 {
-    font-size: 24px;
+    font-size: 22px;
     font-weight: 700;
     letter-spacing: -0.02em;
     margin-bottom: 6px;
+    color: var(--text-main);
 }
 
 .auth-subcopy {
-    font-size: 14px;
+    font-size: 13.5px;
     color: var(--text-muted);
     margin-bottom: 22px;
 }
@@ -124,31 +143,31 @@
 
 .form-group label {
     display: block;
-    font-size: 13px;
-    font-weight: 500;
-    margin-bottom: 7px;
-    color: #CBD5EE;
+    font-size: 12.5px;
+    font-weight: 600;
+    margin-bottom: 6px;
+    color: var(--text-main);
 }
 
 .form-group input {
     width: 100%;
-    padding: 11px 14px;
-    background: var(--surface-3);
+    padding: 9px 12px;
+    background-color: var(--surface-input);
     border: 1px solid var(--border-subtle);
-    border-radius: 10px;
-    font-size: 14px;
+    border-radius: var(--radius-md);
+    font-size: 13.5px;
     color: var(--text-main);
-    transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+    transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
 .form-group input::placeholder {
-    color: var(--text-soft);
+    color: var(--text-muted);
 }
 
 .form-group input:focus {
     outline: none;
     border-color: var(--accent-primary);
-    box-shadow: 0 0 0 3px rgba(100, 124, 255, 0.2);
+    box-shadow: 0 0 0 2px rgba(213, 138, 36, 0.22);
 }
 
 .password-field {
@@ -163,12 +182,12 @@
 
 .password-toggle {
     position: absolute;
-    right: 8px;
+    right: 6px;
     top: 50%;
     transform: translateY(-50%);
     width: 32px;
     height: 32px;
-    border-radius: 8px;
+    border-radius: var(--radius-sm);
     border: none;
     background: transparent;
     color: var(--text-muted);
@@ -181,21 +200,21 @@
 
 .password-toggle:hover {
     color: var(--text-main);
-    background: rgba(255, 255, 255, 0.06);
+    background-color: var(--surface-hover);
 }
 
 .auth-container .btn-primary {
     width: 100%;
     margin-top: 8px;
-    padding: 12px 18px;
+    padding: 10px 16px;
 }
 
 .auth-switch {
     text-align: center;
-    margin-top: 20px;
-    padding-top: 18px;
+    margin-top: 18px;
+    padding-top: 16px;
     border-top: 1px solid var(--border-subtle);
-    font-size: 13.5px;
+    font-size: 13px;
     color: var(--text-muted);
 }
 
@@ -208,19 +227,21 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 13px;
-    color: var(--text-muted);
-    margin-bottom: 18px;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    margin-bottom: 16px;
 }
 
 .auth-back-link:hover {
-    color: var(--text-main);
+    color: var(--accent-secondary);
 }
 
 .message-box {
-    padding: 11px 14px;
-    border-radius: 10px;
-    font-size: 13.5px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    font-size: 13px;
+    font-weight: 500;
     margin-bottom: 16px;
     border: 1px solid transparent;
     display: none;
@@ -229,15 +250,15 @@
 .message-box.error {
     display: block;
     background-color: var(--danger-bg);
-    border-color: rgba(248, 113, 113, 0.35);
-    color: #FECACA;
+    border-color: var(--danger-border);
+    color: var(--danger-text);
 }
 
 .message-box.success {
     display: block;
     background-color: var(--success-bg);
-    border-color: rgba(52, 211, 153, 0.35);
-    color: #A7F3D0;
+    border-color: var(--success-border);
+    color: var(--success-text);
 }
 
 @media (max-width: 900px) {
@@ -251,6 +272,6 @@
         display: flex;
     }
     .auth-container {
-        padding: 28px 22px;
+        padding: 26px 22px;
     }
 }

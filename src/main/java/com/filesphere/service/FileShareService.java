@@ -2,6 +2,7 @@ package com.filesphere.service;
 
 import com.filesphere.dto.ShareResponse;
 import com.filesphere.entity.*;
+import com.filesphere.exception.IntegrityViolationException;
 import com.filesphere.exception.InvalidRequestException;
 import com.filesphere.exception.ResourceNotFoundException;
 import com.filesphere.exception.ShareLinkExpiredException;
@@ -9,8 +10,11 @@ import com.filesphere.repository.FileRepository;
 import com.filesphere.repository.FileShareRepository;
 import com.filesphere.repository.UserRepository;
 import com.filesphere.util.FileUtils;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.InputStream;
 import java.time.Duration;
@@ -25,7 +29,14 @@ import java.util.stream.Collectors;
 @Service
 public class FileShareService {
 
-    public record ResolvedShareStream(InputStream stream, String fileName, String contentType, long sizeBytes) {
+    public record ResolvedShareStream(InputStream stream,
+                                      String fileName,
+                                      String contentType,
+                                      long sizeBytes,
+                                      IntegrityStatus integrityStatus) {
+        public ResolvedShareStream(InputStream stream, String fileName, String contentType, long sizeBytes) {
+            this(stream, fileName, contentType, sizeBytes, IntegrityStatus.UNVERIFIED);
+        }
     }
 
     // Default link lifetime if the caller doesn't specify one: 7 days.
@@ -45,17 +56,32 @@ public class FileShareService {
     private final UserRepository userRepository;
     private final S3Service s3Service;
     private final ActivityLogService activityLogService;
+    private final IntegrityVerificationService verificationService;
+    private final TransactionTemplate txTemplate;
 
     public FileShareService(FileShareRepository fileShareRepository,
                              FileRepository fileRepository,
                              UserRepository userRepository,
                              S3Service s3Service,
                              ActivityLogService activityLogService) {
+        this(fileShareRepository, fileRepository, userRepository, s3Service, activityLogService, null, null);
+    }
+
+    @Autowired
+    public FileShareService(FileShareRepository fileShareRepository,
+                             FileRepository fileRepository,
+                             UserRepository userRepository,
+                             S3Service s3Service,
+                             ActivityLogService activityLogService,
+                             IntegrityVerificationService verificationService,
+                             PlatformTransactionManager transactionManager) {
         this.fileShareRepository = fileShareRepository;
         this.fileRepository = fileRepository;
         this.userRepository = userRepository;
         this.s3Service = s3Service;
         this.activityLogService = activityLogService;
+        this.verificationService = verificationService;
+        this.txTemplate = transactionManager != null ? new TransactionTemplate(transactionManager) : null;
     }
 
     @Transactional
@@ -176,6 +202,7 @@ public class FileShareService {
     public Map<String, Object> resolveShareLink(String token) {
         FileShare share = validateActiveShareLink(token);
         File file = share.getFile();
+        assertShareTargetNotCorrupted(file);
 
         String url = s3Service.generatePresignedDownloadUrl(file.getS3Key(), PRESIGNED_DOWNLOAD_VALIDITY, file.getOriginalName());
         activityLogService.log(share.getSharedBy(), ActivityAction.DOWNLOAD,
@@ -185,18 +212,69 @@ public class FileShareService {
         result.put("downloadUrl", url);
         result.put("fileName", file.getOriginalName());
         result.put("expiresInSeconds", PRESIGNED_DOWNLOAD_VALIDITY.getSeconds());
+        result.put("integrityStatus", file.getIntegrityStatus().name());
         return result;
     }
 
-    @Transactional
     public ResolvedShareStream openShareLinkStream(String token) {
-        FileShare share = validateActiveShareLink(token);
-        File file = share.getFile();
+        record PreparedShare(File file, Long sharedById) {}
+        PreparedShare prep = executeInTx(() -> {
+            FileShare share = validateActiveShareLink(token);
+            File file = share.getFile();
+            assertShareTargetNotCorrupted(file);
+            if (file.getOwner() != null) {
+                // Ensure lazy owner proxy initializes before returning stream cleanly outside tx
+                file.getOwner().getId();
+            }
+            Long sharedById = share.getSharedBy() != null ? share.getSharedBy().getId() : null;
+            return new PreparedShare(file, sharedById);
+        });
 
-        InputStream stream = s3Service.getObjectStream(file.getS3Key());
-        activityLogService.log(share.getSharedBy(), ActivityAction.DOWNLOAD,
-                "Shared link downloaded for \"" + file.getOriginalName() + "\"");
-        return new ResolvedShareStream(stream, file.getOriginalName(), file.getContentType(), file.getSize());
+        File file = prep.file();
+        InputStream stream = (verificationService != null)
+                ? verificationService.openVerifyingDownloadStream(file, null, prep.sharedById(), "SHARE_LINK_DOWNLOAD")
+                : s3Service.getObjectStream(file.getS3Key());
+
+        try {
+            if (prep.sharedById() != null) {
+                executeInTx(() -> {
+                    userRepository.findById(prep.sharedById()).ifPresent(actor ->
+                            activityLogService.log(actor, ActivityAction.DOWNLOAD,
+                                    "Shared link downloaded for \"" + file.getOriginalName() + "\""));
+                    return null;
+                });
+            }
+            return new ResolvedShareStream(
+                    stream,
+                    file.getOriginalName(),
+                    file.getContentType(),
+                    file.getSize(),
+                    file.getIntegrityStatus());
+        } catch (RuntimeException ex) {
+            try { stream.close(); } catch (Exception ignored) {}
+            throw ex;
+        }
+    }
+
+    private void assertShareTargetNotCorrupted(File file) {
+        if (verificationService != null) {
+            verificationService.assertReadableForDownload(file, null);
+        } else if (file.getIntegrityStatus() == IntegrityStatus.CORRUPTED) {
+            throw IntegrityViolationException.corrupted(
+                    "File \"" + file.getOriginalName() + "\" is marked CORRUPTED and cannot be shared or downloaded.",
+                    IntegrityFailureReason.CHECKSUM_MISMATCH,
+                    file.getId(),
+                    null,
+                    file.getChecksum(),
+                    null);
+        }
+    }
+
+    private <T> T executeInTx(java.util.function.Supplier<T> work) {
+        if (txTemplate == null) {
+            return work.get();
+        }
+        return txTemplate.execute(tx -> work.get());
     }
 
     private FileShare validateActiveShareLink(String token) {

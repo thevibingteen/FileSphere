@@ -33,7 +33,7 @@ import static org.junit.jupiter.api.Assertions.*;
  *   $env:FILESPHERE_RUN_LIVE_S3_TESTS="true"
  *   $env:AWS_PROFILE="filesphere-dev"
  *   $env:AWS_REGION="ap-south-1"
- *   $env:AWS_S3_BUCKET_NAME="filesphere-dev-thevibingteen-2026"
+ *   $env:AWS_S3_BUCKET_NAME="<your-filesphere-s3-bucket>"
  *   mvn test -Plive-aws
  */
 @Tag("live-aws")

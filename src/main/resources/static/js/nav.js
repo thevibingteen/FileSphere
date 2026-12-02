@@ -69,6 +69,15 @@ const FS_ICON_PATHS = {
         ['line', { x1: '12', y1: '9', x2: '12', y2: '13' }],
         ['line', { x1: '12', y1: '17', x2: '12.01', y2: '17' }],
     ],
+    shield: [
+        ['path', { d: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z' }],
+        ['path', { d: 'm9 12 2 2 4-4' }],
+    ],
+    recovery: [
+        ['path', { d: 'M3 12a9 9 0 1 0 3-6.7L3 8' }],
+        ['polyline', { points: '3 3 3 8 8 8' }],
+        ['path', { d: 'm10 12.5 2 2 4-4' }],
+    ],
 };
 
 function fsIcon(name, size = 18) {
@@ -83,25 +92,9 @@ function fsIcon(name, size = 18) {
     svg.setAttribute('stroke-linejoin', 'round');
     svg.setAttribute('aria-hidden', 'true');
 
-    let logoGradId = null;
+    let isLogoMark = false;
     if (name === 'logo') {
-        logoGradId = 'fsLogoGrad-' + (++fsLogoSeq);
-        const defs = document.createElementNS(FS_SVG_NS, 'defs');
-        const grad = document.createElementNS(FS_SVG_NS, 'linearGradient');
-        grad.setAttribute('id', logoGradId);
-        grad.setAttribute('x1', '0%');
-        grad.setAttribute('y1', '0%');
-        grad.setAttribute('x2', '100%');
-        grad.setAttribute('y2', '100%');
-        const s1 = document.createElementNS(FS_SVG_NS, 'stop');
-        s1.setAttribute('offset', '0%');
-        s1.setAttribute('stop-color', '#647CFF');
-        const s2 = document.createElementNS(FS_SVG_NS, 'stop');
-        s2.setAttribute('offset', '100%');
-        s2.setAttribute('stop-color', '#43C9D5');
-        grad.append(s1, s2);
-        defs.appendChild(grad);
-        svg.appendChild(defs);
+        isLogoMark = true;
     }
 
     const shapes = FS_ICON_PATHS[name] || FS_ICON_PATHS.files;
@@ -110,7 +103,7 @@ function fsIcon(name, size = 18) {
         for (const [k, v] of Object.entries(attrs)) {
             node.setAttribute(k, v);
         }
-        if (logoGradId) node.setAttribute('fill', 'url(#' + logoGradId + ')');
+        if (isLogoMark) node.setAttribute('fill', '#FFFFFF');
         svg.appendChild(node);
     }
     return svg;
@@ -234,13 +227,30 @@ function renderSidebar(activePage) {
     if (!sidebar) return;
     fsClear(sidebar);
 
-    const links = [
-        { href: 'dashboard.html', label: 'Dashboard', key: 'dashboard', icon: 'dashboard' },
-        { href: 'files.html', label: 'My Files', key: 'files', icon: 'files' },
-        { href: 'shared.html', label: 'Shared with me', key: 'shared', icon: 'shared' },
-        { href: 'trash.html', label: 'Trash', key: 'trash', icon: 'trash' },
-        { href: 'activity.html', label: 'Activity', key: 'activity', icon: 'activity' },
-        { href: 'profile.html', label: 'Profile', key: 'profile', icon: 'profile' }
+    const linkGroups = [
+        {
+            heading: 'Workspace',
+            items: [
+                { href: 'dashboard.html', label: 'Dashboard', key: 'dashboard', icon: 'dashboard' },
+                { href: 'files.html', label: 'My Files', key: 'files', icon: 'files' },
+                { href: 'shared.html', label: 'Shared with me', key: 'shared', icon: 'shared' },
+                { href: 'trash.html', label: 'Trash', key: 'trash', icon: 'trash' },
+                { href: 'activity.html', label: 'Activity', key: 'activity', icon: 'activity' }
+            ]
+        },
+        {
+            heading: 'Security & Recovery',
+            items: [
+                { href: 'security.html', label: 'Security', key: 'security', icon: 'shield' },
+                { href: 'recovery.html', label: 'Recovery Center', key: 'recovery', icon: 'recovery' }
+            ]
+        },
+        {
+            heading: 'Account',
+            items: [
+                { href: 'profile.html', label: 'Profile', key: 'profile', icon: 'profile' }
+            ]
+        }
     ];
 
     const user = getCurrentUser();
@@ -252,7 +262,7 @@ function renderSidebar(activePage) {
     brand.appendChild(mark);
     const brandText = fsEl('span');
     brandText.appendChild(document.createTextNode('FileSphere'));
-    brandText.appendChild(fsEl('span', { className: 'sidebar-brand-sub', text: 'Cloud Workspace' }));
+    brandText.appendChild(fsEl('span', { className: 'sidebar-brand-sub', text: 'Enterprise Cloud Storage' }));
     brand.appendChild(brandText);
     sidebar.appendChild(brand);
 
@@ -270,13 +280,19 @@ function renderSidebar(activePage) {
 
     const nav = document.createElement('nav');
     nav.setAttribute('aria-label', 'Workspace navigation');
-    links.forEach(l => {
-        const a = document.createElement('a');
-        a.href = l.href;
-        a.className = 'sidebar-link' + (l.key === activePage ? ' active' : '');
-        a.appendChild(fsIcon(l.icon, 18));
-        a.appendChild(fsEl('span', { text: l.label }));
-        nav.appendChild(a);
+    linkGroups.forEach(group => {
+        nav.appendChild(fsEl('div', { className: 'sidebar-section-label', text: group.heading }));
+        group.items.forEach(l => {
+            const a = document.createElement('a');
+            a.href = l.href;
+            a.className = 'sidebar-link' + (l.key === activePage ? ' active' : '');
+            if (l.key === activePage) {
+                a.setAttribute('aria-current', 'page');
+            }
+            a.appendChild(fsIcon(l.icon, 17));
+            a.appendChild(fsEl('span', { text: l.label }));
+            nav.appendChild(a);
+        });
     });
     sidebar.appendChild(nav);
 
@@ -331,4 +347,106 @@ function renderSidebar(activePage) {
     if (window.FileSphereUploadManager && typeof window.FileSphereUploadManager.initDock === 'function') {
         window.FileSphereUploadManager.initDock();
     }
+}
+
+function fsIsProtectiveModeError(httpStatus, payload) {
+    return Number(httpStatus) === 423
+        || (payload && payload.errorCode === 'PROTECTIVE_MODE_ACTIVE');
+}
+
+function fsFormatProtectionBlockedMessage(payload, fallbackMessage) {
+    if (payload && payload.message) {
+        return payload.message;
+    }
+    return fallbackMessage
+        || 'Action paused while Automatic Protective Mode is active. Review alerts in the Security Center to release protection.';
+}
+
+function fsShowProtectionBlockedFeedback(payload, fallbackMessage) {
+    const msg = fsFormatProtectionBlockedMessage(payload, fallbackMessage);
+    if (typeof showToast === 'function') {
+        showToast(msg, 'error');
+    }
+    return msg;
+}
+
+async function fsFetchProtectionStatus() {
+    try {
+        const res = await authFetch('/api/security/protection/status');
+        if (res.status === 401) {
+            clearSession();
+            window.location.href = 'login.html';
+            return null;
+        }
+        if (!res.ok) return null;
+        return await res.json();
+    } catch (_) {
+        return null;
+    }
+}
+
+function fsRenderProtectionBanner(containerEl, protectionStatus, options = {}) {
+    if (!containerEl) return;
+    fsClear(containerEl);
+    if (!protectionStatus || !protectionStatus.active) {
+        containerEl.classList.add('hidden');
+        return;
+    }
+
+    containerEl.classList.remove('hidden');
+    const banner = fsEl('div', { className: 'protection-active-banner' });
+    banner.setAttribute('role', 'alert');
+
+    const topRow = fsEl('div', { className: 'protection-banner-head' });
+    const titleWrap = fsEl('div', { className: 'protection-banner-title-wrap' });
+    const iconSpan = fsEl('span', { className: 'protection-banner-icon' });
+    iconSpan.appendChild(fsIcon('shield', 18));
+    titleWrap.appendChild(iconSpan);
+
+    const headingBlock = fsEl('div');
+    const titleLine = fsEl('div', { className: 'protection-banner-title-row' });
+    titleLine.appendChild(fsEl('strong', { text: 'Automatic Protective Mode Active' }));
+    if (protectionStatus.riskScoreAtActivation != null) {
+        titleLine.appendChild(fsEl('span', {
+            className: 'badge danger',
+            text: `Risk ${protectionStatus.riskScoreAtActivation}/100`
+        }));
+    }
+    if (protectionStatus.triggeringAlertId != null) {
+        titleLine.appendChild(fsEl('span', {
+            className: 'badge warning',
+            text: `Trigger Alert #${protectionStatus.triggeringAlertId}`
+        }));
+    }
+    headingBlock.appendChild(titleLine);
+
+    const detailMsg = fsEl('p', {
+        className: 'protection-banner-text',
+        text: 'Destructive operations (Move to Trash, Permanent Delete, Folder Delete, New Versions) are locked to protect your data. '
+            + 'Safe actions — downloading files, restoring from Trash or version history, browsing, reviewing alerts, and unrelated new uploads — remain available.'
+    });
+    headingBlock.appendChild(detailMsg);
+    if (protectionStatus.blockedOperationsCount > 0) {
+        headingBlock.appendChild(fsEl('div', {
+            className: 'protection-banner-meta muted',
+            text: `Blocked high-risk attempts since activation: ${protectionStatus.blockedOperationsCount}`
+        }));
+    }
+
+    titleWrap.appendChild(headingBlock);
+    topRow.appendChild(titleWrap);
+
+    if (!options.hideSecurityLink) {
+        const actions = fsEl('div', { className: 'protection-banner-actions' });
+        const link = fsEl('a', {
+            className: 'btn-secondary protection-banner-btn',
+            text: 'Review & Release in Security Center'
+        });
+        link.href = 'security.html';
+        actions.appendChild(link);
+        topRow.appendChild(actions);
+    }
+
+    banner.appendChild(topRow);
+    containerEl.appendChild(banner);
 }

@@ -49,9 +49,19 @@ class FileApiIntegrationTest extends AbstractIntegrationTest {
     @Autowired private ActivityLogRepository activityLogRepository;
     @Autowired private FinalizationRecoveryScheduler recoveryScheduler;
 
+    private final Map<String, byte[]> uploadedObjects = new java.util.concurrent.ConcurrentHashMap<>();
+
     @BeforeEach
     void stubS3() {
-        when(s3Service.uploadObject(anyString(), any(byte[].class), any())).thenReturn("fake-s3-version-id");
+        uploadedObjects.clear();
+        when(s3Service.uploadObject(anyString(), any(byte[].class), any())).thenAnswer(inv -> {
+            uploadedObjects.put(inv.getArgument(0), ((byte[]) inv.getArgument(1)).clone());
+            return "fake-s3-version-id";
+        });
+        when(s3Service.getObjectStream(anyString())).thenAnswer(inv -> {
+            byte[] stored = uploadedObjects.get(inv.getArgument(0));
+            return stored != null ? new ByteArrayInputStream(stored) : null;
+        });
         when(s3Service.getStorageProvider()).thenReturn("local");
         when(s3Service.getUploadMode()).thenReturn("SERVER_CHUNKED");
     }
@@ -232,8 +242,18 @@ class FileApiIntegrationTest extends AbstractIntegrationTest {
 
         mvc.perform(delete("/api/files/" + id).header("Authorization", a)).andExpect(status().isOk());
         mvc.perform(delete("/api/files/" + id + "/permanent").header("Authorization", a)).andExpect(status().isOk());
-        verify(s3Service).deleteObject(anyString());
+        // Phase 8 checkpoint retention protects the storage object until the checkpoint is explicitly purged.
+        verify(s3Service, org.mockito.Mockito.never()).deleteObject(anyString());
         mvc.perform(get("/api/files/trash").header("Authorization", a)).andExpect(jsonPath("$", hasSize(0)));
+
+        MvcResult cpRes = mvc.perform(get("/api/recovery/checkpoints").header("Authorization", a))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content", hasSize(1)))
+                .andReturn();
+        long cpId = ((Number) JsonPath.read(cpRes.getResponse().getContentAsString(), "$.content[0].id")).longValue();
+        mvc.perform(delete("/api/recovery/checkpoints/" + cpId).header("Authorization", a))
+                .andExpect(status().isOk());
+        verify(s3Service).deleteObject(anyString());
     }
 
     // ---------------- folders ----------------
@@ -336,11 +356,10 @@ class FileApiIntegrationTest extends AbstractIntegrationTest {
     }
 
     @Test
-    void shareLink_redirectsToPresignedUrl_andStopsWorkingAfterRevoke() throws Exception {
+    void shareLink_streamsVerifiedBytes_andStopsWorkingAfterRevoke() throws Exception {
         TestUser alice = registerUser("Alice");
-        long id = uploadTextFile(alice, "link.txt", uniqueContent());
-        when(s3Service.generatePresignedDownloadUrl(anyString(), any(), anyString()))
-                .thenReturn("https://example.invalid/presigned-url");
+        String payload = uniqueContent();
+        long id = uploadTextFile(alice, "link.txt", payload);
 
         MvcResult res = mvc.perform(post("/api/files/" + id + "/share").header("Authorization", alice.bearer())
                         .contentType(MediaType.APPLICATION_JSON)
@@ -351,11 +370,14 @@ class FileApiIntegrationTest extends AbstractIntegrationTest {
         String token = JsonPath.read(json, "$.shareToken");
         long shareId = ((Number) JsonPath.read(json, "$.id")).longValue();
 
-        // No login needed to open the link.
+        // No login needed to open the link; streams verified bytes in both local and S3 modes.
+        when(s3Service.getObjectStream(anyString()))
+                .thenReturn(new ByteArrayInputStream(payload.getBytes(StandardCharsets.UTF_8)));
         mvc.perform(get("/api/shared/links/" + token))
-                .andExpect(status().isFound())
+                .andExpect(status().isOk())
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers
-                        .header().string("Location", "https://example.invalid/presigned-url"));
+                        .header().string("X-FileSphere-Integrity-Status", "VERIFIED"))
+                .andExpect(content().string(payload));
 
         mvc.perform(delete("/api/shares/" + shareId).header("Authorization", alice.bearer())).andExpect(status().isOk());
         mvc.perform(get("/api/shared/links/" + token)).andExpect(status().isGone());
@@ -501,6 +523,13 @@ class FileApiIntegrationTest extends AbstractIntegrationTest {
         mvc.perform(delete("/api/files/" + fileId + "/permanent").header("Authorization", alice.bearer()))
                 .andExpect(status().isOk());
 
+        verify(s3Service, org.mockito.Mockito.never()).deleteObject(anyString());
+        MvcResult cpRes = mvc.perform(get("/api/recovery/checkpoints").header("Authorization", alice.bearer()))
+                .andExpect(status().isOk())
+                .andReturn();
+        long cpId = ((Number) JsonPath.read(cpRes.getResponse().getContentAsString(), "$.content[0].id")).longValue();
+        mvc.perform(delete("/api/recovery/checkpoints/" + cpId).header("Authorization", alice.bearer()))
+                .andExpect(status().isOk());
         verify(s3Service).deleteObject(anyString());
         mvc.perform(get("/api/files/trash").header("Authorization", alice.bearer()))
                 .andExpect(status().isOk())
@@ -612,7 +641,8 @@ class FileApiIntegrationTest extends AbstractIntegrationTest {
 
         long v1Id = ((Number) JsonPath.read(versionsRes.getResponse().getContentAsString(), "$[1].id")).longValue();
 
-        // Restore v1 -> currentVersion 3 and contentType back to text/plain
+        // Restore v1 (ensure storage stream mock returns v1Bytes for verify-before-restore check)
+        when(s3Service.getObjectStream(anyString())).thenAnswer(inv -> new ByteArrayInputStream(v1Bytes));
         mvc.perform(post("/api/files/" + fileId + "/versions/" + v1Id + "/restore").header("Authorization", a))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.currentVersion").value(3))
@@ -622,7 +652,6 @@ class FileApiIntegrationTest extends AbstractIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.contentType").value("text/plain"));
 
-        when(s3Service.getObjectStream(anyString())).thenAnswer(inv -> new ByteArrayInputStream(v1Bytes));
         mvc.perform(get("/api/files/" + fileId + "/download").header("Authorization", a))
                 .andExpect(status().isOk())
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()

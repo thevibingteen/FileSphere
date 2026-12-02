@@ -25,6 +25,7 @@ desktop.ini
 # Sensitive configuration files
 application-local.properties
 application-secrets.properties
+application-*-secrets.properties
 *.pem
 *.key
 
