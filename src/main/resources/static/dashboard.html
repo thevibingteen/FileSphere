@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FileSphere - Dashboard</title>
+    <link rel="icon" href="favicon.ico" type="image/x-icon" />
+    <link rel="stylesheet" href="css/style.css" />
+    <link rel="stylesheet" href="css/app.css" />
+</head>
+<body>
+    <div class="app-layout">
+        <div id="sidebar" class="sidebar"></div>
+        <main class="main-column">
+            <div class="page-content">
+                <div class="page-header">
+                    <div>
+                        <h1>Dashboard</h1>
+                        <p class="page-subtitle">Enterprise storage capacity, workspace activity, security posture, and recovery health.</p>
+                    </div>
+                    <div class="page-header-actions">
+                        <div id="dashboard-user-context" class="account-chip hidden"></div>
+                        <a href="files.html" class="btn-primary">Open My Files</a>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-title-row">
+                        <h2>Storage Used</h2>
+                        <span id="storage-text" class="muted">Loading...</span>
+                    </div>
+                    <div class="bar-outer"><div class="bar-inner" id="storage-bar"></div></div>
+                    <div class="storage-overview-meta">
+                        <span id="storage-used-detail">Calculating capacity...</span>
+                        <span id="storage-available-detail"></span>
+                    </div>
+                </div>
+
+                <div class="stats">
+                    <div class="stat">
+                        <div>
+                            <div class="num" id="stat-files">-</div>
+                            <div class="label">Active Files</div>
+                        </div>
+                        <div class="stat-icon kpi-blue" aria-hidden="true">
+                            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8">
+                                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                                <polyline points="14 2 14 8 20 8" />
+                            </svg>
+                        </div>
+                    </div>
+
+                    <div class="stat">
+                        <div>
+                            <div class="num" id="stat-folders">-</div>
+                            <div class="label">Folders</div>
+                        </div>
+                        <div class="stat-icon kpi-slate" aria-hidden="true">
+                            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8">
+                                <path d="M3 7a2 2 0 0 1 2-2h4.2l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+                            </svg>
+                        </div>
+                    </div>
+
+                    <div class="stat">
+                        <div>
+                            <div class="num" id="stat-shared">-</div>
+                            <div class="label">Active Shares</div>
+                        </div>
+                        <div class="stat-icon kpi-green" aria-hidden="true">
+                            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8">
+                                <path d="M10 13a5 5 0 0 0 7.54.54l2.92-2.92a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                                <path d="M14 11a5 5 0 0 0-7.54-.54l-2.92 2.92a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                            </svg>
+                        </div>
+                    </div>
+
+                    <div class="stat">
+                        <div>
+                            <div class="num" id="stat-trash">-</div>
+                            <div class="label">Trash</div>
+                        </div>
+                        <div class="stat-icon kpi-amber" aria-hidden="true">
+                            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8">
+                                <polyline points="3 6 5 6 21 6" />
+                                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                            </svg>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="dashboard-split">
+                    <div class="card">
+                        <div class="card-title-row">
+                            <h2>Recent files</h2>
+                            <a href="files.html" class="card-link-action">View all files</a>
+                        </div>
+                        <ul class="list" id="recent-files"></ul>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-title-row">
+                            <h2>Recent activity</h2>
+                            <a href="activity.html" class="card-link-action">View timeline</a>
+                        </div>
+                        <ul class="list" id="recent-activity"></ul>
+                    </div>
+                </div>
+
+                <section id="recovery-summary-section" class="card" aria-live="polite">
+                    <div class="card-title-row">
+                        <div>
+                            <h2>Integrity &amp; Disaster Recovery</h2>
+                            <span class="muted">SHA-256 checkpoint health and incident overview</span>
+                        </div>
+                        <a href="recovery.html" class="btn-secondary small">Open Recovery Center</a>
+                    </div>
+                    <div class="security-summary-grid" style="margin-bottom: 0;">
+                        <div class="security-metric-card">
+                            <div class="security-metric-top">
+                                <span class="security-metric-label">Verified Checkpoints</span>
+                                <span class="badge muted" id="rec-verified-badge" style="margin-right: 0;">LOADING</span>
+                            </div>
+                            <div class="security-score-num" id="rec-verified-count">-</div>
+                            <div class="muted" id="rec-recoverable-note">Loading checkpoints...</div>
+                        </div>
+                        <div class="security-metric-card">
+                            <div class="security-metric-top">
+                                <span class="security-metric-label">Integrity Incidents</span>
+                                <span class="badge muted" id="rec-incidents-badge" style="margin-right: 0;">CHECKING</span>
+                            </div>
+                            <div class="security-score-num" id="rec-open-incidents">-</div>
+                            <div class="muted" id="rec-corrupted-note">Checking integrity records...</div>
+                        </div>
+                        <div class="security-metric-card">
+                            <div class="security-metric-top">
+                                <span class="security-metric-label">Restored Checkpoints</span>
+                                <span class="badge teal" style="margin-right: 0;">RECOVERY</span>
+                            </div>
+                            <div class="security-score-num" id="rec-restored-count">-</div>
+                            <div class="muted" id="rec-total-note">Active checkpoints tracked</div>
+                        </div>
+                    </div>
+                </section>
+
+                <section id="security-monitoring-section" class="card security-panel" aria-live="polite"></section>
+            </div>
+        </main>
+    </div>
+
+    <script src="js/auth.js"></script>
+    <script src="js/upload-manager.js"></script>
+    <script src="js/nav.js"></script>
+    <script src="js/toast.js"></script>
+    <script src="js/security-monitor.js"></script>
+    <script src="js/dashboard.js"></script>
+    <script>renderSidebar('dashboard');</script>
+</body>
+</html>

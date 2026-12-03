@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FileSphere - My Files</title>
+    <link rel="icon" href="favicon.ico" type="image/x-icon" />
+    <link rel="stylesheet" href="css/style.css" />
+    <link rel="stylesheet" href="css/app.css" />
+</head>
+<body>
+    <div class="app-layout">
+        <div id="sidebar" class="sidebar"></div>
+        <main class="main-column">
+            <div class="page-content">
+                <div id="protection-banner-slot" class="protection-banner-slot hidden"></div>
+                <div class="page-header">
+                    <div>
+                        <h1>My Files</h1>
+                        <p class="page-subtitle">Upload, organize, share, and manage file versions in your encrypted drive.</p>
+                    </div>
+                </div>
+
+                <section class="upload-box" aria-label="Upload workspace">
+                    <div class="upload-header">
+                        <h2>Upload files</h2>
+                        <span class="upload-formats" id="upload-formats-label">Supported types: loading upload configuration...</span>
+                    </div>
+
+                    <div class="drop-zone" id="drop-zone">
+                        <input type="file" id="file-input" class="sr-only" multiple />
+                        <div class="drop-zone-left">
+                            <span class="drop-zone-icon" aria-hidden="true">
+                                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8">
+                                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                                    <polyline points="17 8 12 3 7 8" />
+                                    <line x1="12" y1="3" x2="12" y2="15" />
+                                </svg>
+                            </span>
+                            <div>
+                                <div class="drop-zone-title">Drag and drop files here, or browse multiple files from your computer</div>
+                                <div class="drop-zone-sub">Uploads into the folder currently open below • Bounded multi-file queue survives navigation</div>
+                            </div>
+                        </div>
+
+                        <div class="drop-zone-actions">
+                            <button type="button" id="browse-files-btn" class="btn-secondary">Browse files</button>
+                            <button type="button" id="upload-btn" class="btn-primary">Upload</button>
+                        </div>
+                    </div>
+
+                    <div id="selected-file-bar" class="selection-panel hidden" aria-label="Selected files pending upload">
+                        <div class="selection-panel-header">
+                            <div class="selection-panel-meta">
+                                <span class="badge teal" id="selected-count-badge">0 selected</span>
+                                <span id="selected-file-name" class="selected-file-name"></span>
+                                <span id="selected-file-size" class="selected-file-size"></span>
+                                <span id="selected-quota-summary" class="selected-quota-summary"></span>
+                            </div>
+                            <div class="selection-panel-actions">
+                                <button type="button" id="add-more-files-btn" class="small btn-secondary">+ Add more</button>
+                                <button type="button" id="clear-file-btn" class="small btn-secondary">Clear selection</button>
+                                <button type="button" id="start-queue-btn" class="small btn-primary">Start upload</button>
+                            </div>
+                        </div>
+                        <div id="selected-files-list" class="selected-files-list"></div>
+                    </div>
+
+                    <div id="upload-queue-center" class="upload-queue-center hidden" aria-label="Upload queue center"></div>
+
+                    <div id="upload-message" class="upload-feedback" role="status"></div>
+                </section>
+
+                <div class="toolbar">
+                    <div class="search-wrap">
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                            <circle cx="11" cy="11" r="8" />
+                            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                        </svg>
+                        <input type="text" id="search-input" placeholder="Search files by name..." aria-label="Search files by name" />
+                    </div>
+                    <select id="type-filter" aria-label="Filter by file type">
+                        <option value="">All types</option>
+                        <option value="documents">Documents</option>
+                        <option value="images">Images</option>
+                        <option value="videos">Videos</option>
+                        <option value="archives">Archives</option>
+                    </select>
+                    <select id="sort-by" aria-label="Sort files by">
+                        <option value="date">Sort: Date</option>
+                        <option value="name">Sort: Name</option>
+                        <option value="size">Sort: Size</option>
+                    </select>
+                    <select id="sort-dir" aria-label="Sort direction">
+                        <option value="desc">Descending</option>
+                        <option value="asc">Ascending</option>
+                    </select>
+                    <div class="view-toggle" role="group" aria-label="Display layout">
+                        <button type="button" id="view-list-btn" class="view-btn active" title="List view" aria-label="List view">
+                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                                <line x1="8" y1="6" x2="21" y2="6" />
+                                <line x1="8" y1="12" x2="21" y2="12" />
+                                <line x1="8" y1="18" x2="21" y2="18" />
+                                <circle cx="4" cy="6" r="1" />
+                                <circle cx="4" cy="12" r="1" />
+                                <circle cx="4" cy="18" r="1" />
+                            </svg>
+                        </button>
+                        <button type="button" id="view-grid-btn" class="view-btn" title="Grid view" aria-label="Grid view">
+                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                                <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                                <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                                <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                                <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                            </svg>
+                        </button>
+                    </div>
+                    <button type="button" id="new-folder-btn" class="btn-secondary">+ New Folder</button>
+                </div>
+
+                <nav id="breadcrumb" class="breadcrumb-bar" aria-label="Folder breadcrumbs"></nav>
+
+                <div id="folders-heading" class="section-label hidden">Folders</div>
+                <div id="folders-container" class="folder-grid"></div>
+
+                <div class="section-label">Files</div>
+                <div id="files-container"></div>
+            </div>
+        </main>
+    </div>
+
+    <script src="js/auth.js"></script>
+    <script src="js/upload-manager.js"></script>
+    <script src="js/nav.js"></script>
+    <script src="js/toast.js"></script>
+    <script src="js/recovery-center.js"></script>
+    <script src="js/files.js"></script>
+    <script>renderSidebar('files');</script>
+</body>
+</html>

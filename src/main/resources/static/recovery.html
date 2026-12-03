@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FileSphere - Recovery Center</title>
+    <link rel="icon" href="favicon.ico" type="image/x-icon" />
+    <link rel="stylesheet" href="css/style.css" />
+    <link rel="stylesheet" href="css/app.css" />
+</head>
+<body>
+    <div class="app-layout">
+        <div id="sidebar" class="sidebar"></div>
+        <main class="main-column">
+            <div class="page-content">
+                <div class="page-header">
+                    <div>
+                        <h1>Recovery Center</h1>
+                        <p class="page-subtitle">SHA-256 verification status, protected recovery checkpoints, corruption incidents, and disaster recovery history.</p>
+                    </div>
+                    <div class="page-header-actions">
+                        <a href="security.html" class="btn-secondary">Security Center</a>
+                        <a href="dashboard.html" class="btn-secondary">Back to Dashboard</a>
+                    </div>
+                </div>
+
+                <section id="recovery-center-section" class="card security-panel" aria-live="polite"></section>
+            </div>
+        </main>
+    </div>
+
+    <script src="js/auth.js"></script>
+    <script src="js/upload-manager.js"></script>
+    <script src="js/nav.js"></script>
+    <script src="js/toast.js"></script>
+    <script src="js/recovery-center.js"></script>
+    <script>
+        if (!isLoggedIn()) {
+            window.location.href = 'login.html';
+        } else {
+            renderSidebar('recovery');
+            FileSphereRecoveryCenter.mount({
+                containerId: 'recovery-center-section'
+            });
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+[
+  {
+    "AllowedHeaders": [
+      "*"
+    ],
+    "AllowedMethods": [
+      "PUT",
+      "GET",
+      "HEAD"
+    ],
+    "AllowedOrigins": [
+      "http://localhost:8080",
+      "http://localhost:18089",
+      "https://your-filesphere-domain.example.com"
+    ],
+    "ExposeHeaders": [
+      "ETag",
+      "x-amz-version-id",
+      "Content-Length"
+    ],
+    "MaxAgeSeconds": 3600
+  }
+]

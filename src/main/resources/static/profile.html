@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FileSphere - Profile</title>
+    <link rel="icon" href="favicon.ico" type="image/x-icon" />
+    <link rel="stylesheet" href="css/style.css" />
+    <link rel="stylesheet" href="css/app.css" />
+    <link rel="stylesheet" href="css/auth.css" />
+</head>
+<body>
+    <div class="app-layout">
+        <div id="sidebar" class="sidebar"></div>
+        <main class="main-column">
+            <div class="page-content">
+                <div class="page-header">
+                    <div>
+                        <h1>Profile</h1>
+                        <p class="page-subtitle">Manage your display name and account password.</p>
+                    </div>
+                </div>
+
+                <div class="profile-grid">
+                    <div class="card" style="margin-bottom: 0;">
+                        <div class="card-title-row">
+                            <h2>Account details</h2>
+                        </div>
+                        <div class="info-row"><span>Name</span><span id="info-name">-</span></div>
+                        <div class="info-row"><span>Email</span><span id="info-email">-</span></div>
+                        <div class="info-row"><span>Role</span><span id="info-role" class="badge" style="margin-right: 0;">-</span></div>
+                        <div class="info-row"><span>Member since</span><span id="info-created">-</span></div>
+                    </div>
+
+                    <div style="display: flex; flex-direction: column; gap: 18px;">
+                        <div class="card" style="margin-bottom: 0;">
+                            <div class="card-title-row">
+                                <h2>Update name</h2>
+                            </div>
+                            <div class="form-group">
+                                <label for="name-input">Display name</label>
+                                <input type="text" id="name-input" placeholder="Your name" />
+                            </div>
+                            <button type="button" id="save-name-btn" class="btn-primary">Save</button>
+                        </div>
+
+                        <div class="card" style="margin-bottom: 0;">
+                            <div class="card-title-row">
+                                <h2>Change password</h2>
+                            </div>
+                            <div class="form-group">
+                                <label for="current-password">Current password</label>
+                                <div class="password-field">
+                                    <input type="password" id="current-password" autocomplete="current-password" />
+                                    <button type="button" class="password-toggle" data-target="current-password" aria-label="Show password"></button>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="new-password">New password (min 8 characters)</label>
+                                <div class="password-field">
+                                    <input type="password" id="new-password" autocomplete="new-password" minlength="8" />
+                                    <button type="button" class="password-toggle" data-target="new-password" aria-label="Show password"></button>
+                                </div>
+                            </div>
+                            <button type="button" id="change-password-btn" class="btn-primary">Change Password</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <script src="js/auth.js"></script>
+    <script src="js/upload-manager.js"></script>
+    <script src="js/nav.js"></script>
+    <script src="js/toast.js"></script>
+    <script src="js/profile.js"></script>
+    <script>renderSidebar('profile');</script>
+</body>
+</html>
