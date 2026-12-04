@@ -1,28 +1,77 @@
 # Phase 14 — Deployment
 
-## 1. What we are building and WHY
-So far FileSphere runs only on your laptop. Deployment puts it on a server on the internet, **securely**.
-Rules we keep: no AWS keys anywhere, private bucket, least-privilege IAM, HTTPS, database not public, dual storage switching via configuration (`STORAGE_PROVIDER=s3` in prod, `local` in dev/test).
+## 1. Current live deployment (presentation/demo environment)
 
-## 2. Architecture
-```
- Browser ──HTTPS──▶ Caddy (reverse proxy, free auto-HTTPS certificate)
-    │                 │  http://127.0.0.1:8080  (never exposed publicly)
-    │                 ▼
-    │     ┌───────── EC2 instance ─────────┐
-    │     │  Docker container: FileSphere  │──── IAM ROLE (temporary keys, scoped S3 policy) ──▶ S3 bucket (PRIVATE,
-    │     └────────────────────────────────┘                                                    versioned, encrypted)
-    │                 │ port 3306 (only from EC2's security group)                                    ▲
-    │                 ▼                                                                               │
-    │          RDS MySQL (NOT publicly accessible)                                                    │
-    └─────── Direct HTTPS PUT chunks (short-lived presigned part URLs for large files ≥ multi-GB) ────┘
-```
-* **IAM role instead of access keys**: AWS gives the EC2 instance short-lived credentials automatically.
-  The SDK's `DefaultCredentialsProvider` (in `S3Config`) finds them. There is nothing to leak.
-* **Direct presigned multipart uploads**: Large files (3 GB+ videos, archives, datasets) upload directly from the browser to S3 in parallel chunks using short-lived presigned URLs, avoiding proxy timeouts and JVM heap buffering.
-* **Security groups** are firewalls: internet → 80/443 only; SSH (22) only from *your* IP; MySQL only from the app server.
+The current public FileSphere deployment uses **Vercel + Railway + Amazon S3**. This is the architecture to describe during the project presentation.
 
-## 3. What changed in the project
+```mermaid
+flowchart TD
+  U[User browser] -->|HTTPS| V[Vercel · static frontend]
+  V -->|/api/* rewrite| API[Railway · Spring Boot API]
+  API --> DB[(Railway MySQL)]
+  API -->|AWS SDK v2| S3[(Private Amazon S3 bucket)]
+  U -.->|Short-lived presigned part PUTs\nfor large multipart uploads| S3
+  GH[GitHub · source and CI] --> V
+```
+
+| Component | Current responsibility | Live endpoint / location |
+|---|---|---|
+| GitHub | Source code, version history, CI workflow | [thevibingteen/FileSphere](https://github.com/thevibingteen/FileSphere) |
+| Vercel | Serves HTML, CSS and JavaScript; rewrites API paths | [filesphere-web.vercel.app](https://filesphere-web.vercel.app/) |
+| Railway API | Runs Java 17 / Spring Boot backend and REST endpoints | [filesphere-api-production.up.railway.app](https://filesphere-api-production.up.railway.app/) |
+| Railway MySQL | Stores users, folders, file metadata, versions and security/audit records | MySQL service in the Railway production project |
+| Amazon S3 | Stores uploaded file objects and object versions | Configured S3 bucket in `ap-south-1` |
+
+### Request routing
+
+1. The browser loads the frontend from Vercel over HTTPS.
+2. Frontend calls such as `/api/auth/login` go to the same Vercel origin.
+3. The committed `src/main/resources/static/vercel.json` rewrite forwards `/api/*` to the Railway API while preserving the path.
+4. Railway's Spring Boot application validates JWTs, applies authorization/business rules, and reads/writes metadata in Railway MySQL.
+5. The backend accesses Amazon S3 for object operations. Large multipart uploads use short-lived presigned part URLs so the browser can upload parts directly to S3.
+
+### Production configuration and secrets
+
+The Railway API service uses the `prod` Spring profile, `DDL_AUTO=validate`, and `STORAGE_PROVIDER=s3`. Database, JWT and AWS credentials are configured as Railway service variables; they must never be committed to GitHub or placed in frontend JavaScript. The S3 application policy is restricted to the configured bucket and `users/*` object prefix.
+
+Vercel owns the frontend deployment and rewrite configuration. Railway owns the backend process and MySQL service. These deployments and their environment variables are managed independently, so verify both platform deployments after changing code or configuration.
+
+### Production smoke-test checklist
+
+- Open the [live frontend](https://filesphere-web.vercel.app/) and verify registration, login and logout.
+- Verify authenticated file listing, folder navigation, download and a small test upload.
+- Verify file versioning, Trash/restore and the Security and Recovery pages.
+- Verify that unauthenticated requests to protected APIs return `401`.
+- Check Railway API logs and MySQL record changes while testing.
+- Check the S3 bucket for the corresponding object; do not make the bucket public.
+
+## 2. Source control and CI
+
+GitHub is the source repository, not the place where production user credentials or uploaded file bytes are stored. The `.github/workflows/ci.yml` workflow runs `mvn -B verify` and builds a Docker image as a sanity check. The live CI state is shown by the badge in the repository README.
+
+A push to `main` may trigger the platform deployments according to each platform's connected deployment settings. Check the Vercel deployment and Railway deployment independently; a successful frontend deployment does not prove that the API deployment succeeded, and vice versa.
+
+## 3. Alternative self-managed deployment: AWS EC2 + RDS
+
+The following instructions preserve a second, self-managed hosting option. **This is not the current live demo architecture described in Section 1.** Use it only when intentionally moving the backend to your own EC2/RDS infrastructure.
+
+```
+ Browser ──HTTPS──▶ Caddy (reverse proxy)
+                         │
+                         ▼
+                EC2 Docker container
+                  │             │
+                  ▼             ▼
+              RDS MySQL     Private S3
+                 (private)   (versioned/encrypted)
+```
+
+- An EC2 instance profile can provide temporary IAM role credentials to the AWS SDK instead of static access keys.
+- RDS should not be publicly accessible; allow MySQL only from the application server's security group.
+- Caddy or an Application Load Balancer can terminate HTTPS.
+- Large multipart uploads can still use short-lived presigned S3 part URLs.
+
+### 3.1 Deployment-related project files
 | File | Purpose |
 |---|---|
 | `src/main/resources/application-prod.properties` | production settings (`STORAGE_PROVIDER=s3`, no SQL logging, no stack traces, `ddl-auto=validate`, proxy HTTPS headers) |
@@ -34,7 +83,7 @@ Rules we keep: no AWS keys anywhere, private bucket, least-privilege IAM, HTTPS,
 
 Replace `YOUR_BUCKET_NAME` in the JSON files and `your-filesphere-domain.example.com` in `deploy/aws/s3-cors.json` with your real bucket name and origin.
 
-## 4. Step A — try it locally with Docker first (recommended)
+### 3.2 Step A — try it locally with Docker first
 Install Docker Desktop, then in the project folder:
 ```
 cp .env.example .env        # Windows: copy .env.example .env
@@ -49,7 +98,7 @@ Expected: MySQL becomes healthy, then a line like `Started FileSphereApplication
 Open http://localhost:8080 → register → upload a file. Then edit `.env`, remove the `DDL_AUTO` line (tables exist now) and
 `docker compose up -d` again — the app must still start (that proves `validate` mode is happy).
 
-## 5. Step B — harden the S3 bucket (console or CLI)
+### 3.3 Step B — harden the S3 bucket (console or CLI)
 1. **Block all public access**: ON (all four boxes).
 2. **Versioning**: Enabled.
 3. **Default encryption**: SSE-S3 (AES-256), or optional customer-managed KMS (`AWS_S3_KMS_KEY_ID`).
@@ -69,7 +118,7 @@ aws s3api put-bucket-cors --bucket YOUR_BUCKET_NAME --cors-configuration file://
 aws s3api put-bucket-lifecycle-configuration --bucket YOUR_BUCKET_NAME --lifecycle-configuration file://deploy/aws/s3-lifecycle.json
 ```
 
-## 6. Step C — IAM role for the server (least privilege)
+### 3.4 Step C — IAM role for an EC2 server (least privilege)
 The code calls `ListObjectsV2` on startup (`s3:ListBucket` on **this one bucket** for orphaned upload reconciliation) plus `PutObject`, `GetObject`, `GetObjectVersion`, `DeleteObject`, `AbortMultipartUpload`, and `ListMultipartUploadParts` on objects inside **this one bucket** — so the policy grants strictly those scoped permissions and never `*`.
 ```
 aws iam create-policy --policy-name FileSphereS3Access --policy-document file://deploy/aws/iam-policy-filesphere-app.json
@@ -80,12 +129,12 @@ aws iam add-role-to-instance-profile --instance-profile-name FileSphereEc2Profil
 ```
 (Console: IAM → Roles → Create role → AWS service → EC2 → attach your policy.)
 
-## 7. Step D — database (RDS MySQL)
+### 3.5 Step D — database (RDS MySQL)
 Create an RDS MySQL 8 instance: **Public access = No**, initial database name `filesphere_db`, a strong master password
 (store it in a password manager). Its security group must allow **port 3306 only from the EC2 instance's security group**.
 Note the *endpoint* (looks like `xxxx.region.rds.amazonaws.com`).
 
-## 8. Step E — the server (EC2)
+### 3.6 Step E — the server (EC2)
 1. Launch **Amazon Linux 2023**; attach instance profile `FileSphereEc2Profile`.
 2. Security group: inbound 80 + 443 from anywhere, **22 from My IP only**.
 3. Docker containers cannot reach the role credentials with AWS's default metadata setting. Fix once:
@@ -104,7 +153,7 @@ Note the *endpoint* (looks like `xxxx.region.rds.amazonaws.com`).
    ```
    In `docker-compose.yml` or a prod compose file you can omit the local `db` container when using RDS. Run `DDL_AUTO=update` on the first start only, then remove it.
 
-## 9. Step F — HTTPS
+### 3.7 Step F — HTTPS
 You need a domain name pointing (A record) to the EC2 public IP. Install Caddy (see caddyserver.com/docs/install) and use this `Caddyfile`:
 ```
 your-filesphere-domain.example.com {
@@ -114,7 +163,7 @@ your-filesphere-domain.example.com {
 Caddy obtains and renews the certificate automatically. Alternative used in bigger setups: Application Load Balancer + AWS Certificate Manager.
 Because the app runs with `server.forward-headers-strategy=framework`, it knows the original request was HTTPS.
 
-## 10. Verify
+### 3.8 Verify
 ```
 curl https://your-filesphere-domain.example.com/api/health                 # {"status":"UP",...}
 curl -i https://your-filesphere-domain.example.com/api/files               # 401
@@ -122,7 +171,7 @@ curl -i https://your-filesphere-domain.example.com/api/files               # 401
 In the browser: register → upload (small + 3 GB multipart video/archive) → download → share link → open link in a private window.
 In S3 console: the plain object URL still says **AccessDenied**.
 
-## 11. Common errors and fixes
+### 3.9 Common errors and fixes
 | Symptom | Cause | Fix |
 |---|---|---|
 | App exits: `Could not resolve placeholder 'JWT_SECRET'` | env var missing | check `--env-file` path and spelling |
@@ -133,20 +182,21 @@ In S3 console: the plain object URL still says **AccessDenied**.
 | Browser multipart PUT blocked by CORS or missing ETag | S3 CORS missing `PUT` or `ExposeHeaders: ETag` | apply updated `deploy/aws/s3-cors.json` |
 | Upload of single-request file fails with 413 | proxy limit (`MAX_FILE_SIZE_MB`) or user storage quota | large files automatically use `/api/files/multipart/*` up to `MULTIPART_MAX_FILE_SIZE_BYTES` (default 5 GB) |
 
-## 12. Cost and cleanup
+### 3.10 Cost and cleanup
 Check current AWS pricing / free-tier rules for your account. When you finish demoing: stop or terminate EC2, delete RDS
 (take a snapshot if you want to keep data), empty and delete the S3 bucket (**all versions**), and delete the IAM user/keys you used for the laptop test.
 
-## 13. Known limitations
+### 3.11 Known limitations
 * JWT is kept in the browser's `localStorage` and logout is client-side; a stolen token works until it expires (24 h). Future: short-lived tokens + refresh, token blocklist.
 * No login rate-limiting yet. Future: Bucket4j / AWS WAF.
 * Tables are created by Hibernate; a production team would use Flyway migrations.
 * Standalone admin analytics/user-management UI, e-mail verification, and ML-based anomaly models are planned future enhancements (per-user behaviour-based ransomware detection, Automatic Protective Mode `423 LOCKED` with `ADMIN` cross-account release, and SHA-256 Verified Disaster Recovery are implemented).
 
-## 14. Phase 14 checklist
+### 3.12 Alternative deployment checklist
 - [ ] `docker compose up --build` works locally and the app still starts after removing `DDL_AUTO`
 - [ ] Bucket: public access blocked, versioning on, encryption on, TLS-only policy, CORS policy, lifecycle set
 - [ ] EC2 uses an IAM **role**; no AWS keys on the server; `STORAGE_PROVIDER=s3`
 - [ ] RDS is not publicly accessible
 - [ ] HTTPS works; `/api/health` = UP
 - [ ] Small uploads, 3 GB+ multipart uploads, SHA-256 verified public share links, and Trash permanent deletion verified
+

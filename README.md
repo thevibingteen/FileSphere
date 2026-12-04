@@ -7,7 +7,7 @@
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.3.4-brightgreen)
 ![MySQL](https://img.shields.io/badge/Database-MySQL%208%20%2F%20H2-blue)
 ![AWS S3](https://img.shields.io/badge/Storage-AWS%20S3%20%7C%20AES--256--GCM-amber)
-![Tests](https://img.shields.io/badge/Tests-210%20Automated-success)
+[![CI](https://github.com/thevibingteen/FileSphere/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/thevibingteen/FileSphere/actions/workflows/ci.yml)
 
 > **B.Tech CSE Final-Year Major Project — Group G331**
 >
@@ -112,18 +112,14 @@ Releasing requires `POST /api/security/protection/release` with explicit `confir
 
 ## 8. High-Level System Architecture
 
-```text
-Browser UI (11 HTML pages · 13 ES modules · Dark Enterprise Console)
-   │   ├── Bearer JWT REST API (/api/**)
-   │   └── Direct Presigned Part PUTs (<= 5 GB large uploads) ──────────────────────────┐
-   ▼                                                                                      ▼
-Spring Boot 3.3.4 REST Controllers (12 controllers)                               Amazon S3 (Private)
-   │                                                                              or AES-256-GCM Local Store
-   ▼
-Service Layer (File, Multipart, Folder, Share, Version, Ransomware, ProtectiveMode, Recovery)
-   ├──► Post-Commit Event Bus (AFTER_COMMIT / REQUIRES_NEW) ──► Ransomware & Protective Mode
-   ├──► VerifyingDigestInputStream + Identity Pinning (ETag / VersionId / Staging) ──────┘
-   └──► Spring Data JPA / Hibernate (15 Entities) ──► MySQL 8 (Prod/Dev) or H2 (Test)
+```mermaid
+flowchart TD
+  U[User browser] -->|HTTPS| V[Vercel frontend\nHTML · CSS · JavaScript]
+  V -->|/api/* rewrite| R[Railway · Spring Boot 3.3.4 API]
+  R -->|JPA / Hibernate| DB[(Railway MySQL\n15 metadata and audit tables)]
+  R -->|AWS SDK v2| S3[(Private Amazon S3\nfile objects and versions)]
+  U -.->|Short-lived presigned part PUTs\nfor large multipart uploads| S3
+  R --> B[Security and business services\nJWT · ownership · ransomware detection\nProtective Mode · SHA-256 recovery]
 ```
 
 Detailed diagrams & sequences: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · Security deep dive: [`docs/SECURITY_DETECTION.md`](docs/SECURITY_DETECTION.md)
@@ -218,7 +214,7 @@ docker compose up --build
 | Base default | *(none)* | MySQL (`${DB_URL}`, `${DB_USERNAME}`, `${DB_PASSWORD}`) | `local` |
 | `local-mysql-demo` | `--spring.profiles.active=local-mysql-demo` | Local MySQL 8 (`filesphere_db`) | `s3` |
 | `local-demo` | `--spring.profiles.active=local-demo` | File-backed H2 (`./data/filesphere-demo`) | Inherits base (`local` unless set) |
-| `prod` | `SPRING_PROFILES_ACTIVE=prod` | External MySQL / RDS (`ddl-auto=validate`, stack traces hidden, proxy HTTPS headers) | `s3` |
+| `prod` | `SPRING_PROFILES_ACTIVE=prod` | External MySQL (Railway MySQL in the current live deployment; RDS is an alternative) | `s3` |
 | `test` | `@ActiveProfiles("test")` | In-memory H2 (`create-drop`) | `local` |
 
 Core variables (full template in [`.env.example`](.env.example)): `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `JWT_SECRET` (`>= 32` UTF-8 bytes), `STORAGE_PROVIDER` (`s3` \| `local`), `AWS_REGION`, `AWS_S3_BUCKET_NAME`, `AWS_S3_KMS_KEY_ID`, `FILESPHERE_ENCRYPTION_KEY` (required for `local`), `MAX_FILE_SIZE_MB` (`25`), `MULTIPART_MAX_FILE_SIZE_BYTES` (`5368709120`), `RANSOMWARE_*`, `PROTECTION_*`, `RECOVERY_*`.
@@ -237,8 +233,15 @@ mvn test
 
 ---
 
-## 15. Deployment Overview
-Production targets **EC2 (Docker non-root container with attached IAM role, zero static keys)** + **private Amazon RDS MySQL 8** + **private versioned/encrypted AWS S3** + **Caddy or ALB HTTPS termination**. Step-by-step commands, IAM/S3 policy templates, CORS settings, and verification steps live in [`docs/PHASE14-DEPLOYMENT.md`](docs/PHASE14-DEPLOYMENT.md) and [`docs/AWS_SETUP.md`](docs/AWS_SETUP.md).
+## 15. Live Deployment Overview
+
+The current presentation/demo deployment uses **Vercel for the static frontend**, **Railway for the Spring Boot API and MySQL database**, and **Amazon S3 for file objects**. Vercel rewrites `/api/*` requests to the Railway API; the backend accesses the configured S3 bucket using credentials held in Railway environment variables. Large multipart uploads can use short-lived presigned S3 part URLs.
+
+- **Live frontend:** https://filesphere-web.vercel.app/
+- **Production API:** https://filesphere-api-production.up.railway.app/
+- **Source repository:** https://github.com/thevibingteen/FileSphere
+
+The self-managed **EC2 + RDS + Caddy** instructions are retained as an alternative deployment path, not the current hosting topology. See [`docs/PHASE14-DEPLOYMENT.md`](docs/PHASE14-DEPLOYMENT.md), [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), and [`docs/AWS_SETUP.md`](docs/AWS_SETUP.md).
 
 ---
 
@@ -259,7 +262,7 @@ Production targets **EC2 (Docker non-root container with attached IAM role, zero
 | [`docs/SECURITY_DETECTION.md`](docs/SECURITY_DETECTION.md) | Phase 6–8 detection math, `423` policy table, SHA-256 recovery walkthrough & traceability matrix |
 | [`docs/AWS_SETUP.md`](docs/AWS_SETUP.md) | Private S3 bucket, CORS for multipart uploads, lifecycle & 7-permission IAM guide |
 | [`docs/PHASE13-TESTING.md`](docs/PHASE13-TESTING.md) | Complete breakdown of all 28 test classes, offline execution & `curl` checks |
-| [`docs/PHASE14-DEPLOYMENT.md`](docs/PHASE14-DEPLOYMENT.md) | Production Docker, EC2 IAM role, RDS MySQL, HTTPS Caddy & cleanup guide |
+| [`docs/PHASE14-DEPLOYMENT.md`](docs/PHASE14-DEPLOYMENT.md) | Current Vercel + Railway + S3 deployment, plus optional self-managed EC2/RDS guide |
 | [`docs/PROJECT_REPORT.md`](docs/PROJECT_REPORT.md) | Academic project summary, module breakdown, viva Q&A & resume points |
 
 ---

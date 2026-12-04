@@ -111,7 +111,8 @@ class ProfileConfigurationTest {
     void awsIamPolicyTemplate_grantsLeastPrivilegeListBucketAndObjectVersionPermissions() throws Exception {
         String iamJson = Files.readString(Path.of("deploy/aws/iam-policy-filesphere-app.json"), StandardCharsets.UTF_8);
         assertTrue(iamJson.contains("\"s3:ListBucket\""));
-        assertTrue(iamJson.contains("\"arn:aws:s3:::YOUR_BUCKET_NAME\""));
+        assertTrue(iamJson.contains("\"arn:aws:s3:::filesphere-dev-thevibingteen-2026\""));
+        assertFalse(iamJson.contains("YOUR_BUCKET_NAME"), "The committed application policy must not retain a bucket placeholder.");
         assertTrue(iamJson.contains("\"s3:PutObject\""));
         assertTrue(iamJson.contains("\"s3:GetObject\""));
         assertTrue(iamJson.contains("\"s3:GetObjectVersion\""));

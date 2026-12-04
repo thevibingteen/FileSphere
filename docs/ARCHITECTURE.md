@@ -15,23 +15,36 @@ flowchart LR
 * **Repository** – turns Java method calls into SQL.
 * **S3Service** – the *only* class that knows about S3 (swap storage = change one class).
 
-## 2. Deployment view
+## 2. Current production deployment
+
+The live demonstration is deployed as three independently managed services. GitHub stores the source code and CI workflow; it is not the production database or file store.
+
 ```mermaid
-flowchart LR
-  Br[Browser] -->|HTTPS 443| Cd[Caddy proxy]
-  Cd -->|127.0.0.1:8080| App[FileSphere in Docker on EC2]
-  App -->|3306, SG-restricted| RDS[(RDS MySQL, private)]
-  App -->|IAM role temp credentials| S3[(S3 private bucket)]
-  Br -.->|presigned URL, 10 min| S3
+flowchart TD
+  G[GitHub repository\nsource code and CI] --> V[Vercel deployment]
+  U[User browser] -->|HTTPS| V
+  V -->|Static HTML · CSS · JavaScript| U
+  V -->|/api/* rewrite| R[Railway · Spring Boot API]
+  R -->|Spring Data JPA| DB[(Railway MySQL)]
+  R -->|AWS SDK v2 · scoped IAM credentials| S3[(Private Amazon S3 bucket)]
+  U -.->|Short-lived presigned PUT URLs\nfor multipart parts| S3
 ```
 
+- **Vercel** serves the static frontend from `src/main/resources/static/`. Its `vercel.json` rewrite forwards `/api/*` requests to the Railway API.
+- **Railway API service** runs the Java 17 / Spring Boot application with the `prod` profile. Production settings use `ddl-auto=validate`, suppress SQL logging and hide internal error details.
+- **Railway MySQL service** stores users, file/folder metadata, versions, shares, multipart state, activity, security events, alerts, and recovery records.
+- **Amazon S3** stores file bytes and object versions. The application accesses it using AWS SDK credentials supplied through Railway environment variables; the IAM policy is scoped to the configured bucket and the `users/*` object prefix.
+- **GitHub Actions** runs the Maven verification workflow on pushes to `main` and pull requests. Vercel, Railway, and AWS settings/secrets are configured in their respective platforms rather than committed to Git.
+
+The EC2 + RDS + Caddy topology described in older deployment notes is an optional self-managed alternative; it is not the current live demo hosting arrangement.
+
 ## 3. Request flow: upload
-1. Browser sends `POST /api/files/upload` (multipart) with `Authorization: Bearer <JWT>`.
+1. For a regular upload, the browser sends `POST /api/files/upload` with `Authorization: Bearer <JWT>`. For a large multipart upload, it first calls the multipart API to create a session and obtain short-lived presigned part URLs.
 2. `JwtAuthenticationFilter` verifies the token → knows the user id (never taken from the request body).
 3. `FileService` checks: folder belongs to user, extension allowed, size ≤ limit, not empty.
 4. SHA-256 of the bytes is computed; if the user already has an active file with the same hash → `409 This file already exists.`
 5. Filename sanitised; key = `users/{userId}/folders/{folderId|root}/{uuid}-{safeName}`.
-6. `S3Service` uploads (single PUT, or multipart above threshold) with SSE-S3 encryption; S3 returns a version id.
+6. Regular uploads are stored by the backend through `S3Service` using S3 server-side encryption (SSE-S3 by default, or SSE-KMS when configured). For large multipart uploads, the browser sends parts directly to S3 using short-lived presigned URLs; the backend validates and finalizes the upload.
 7. Metadata row in `files`, first row in `file_versions`, row in `activity_logs`.
 
 ## 4. Request flow: download by another user
