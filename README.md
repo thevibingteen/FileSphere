@@ -7,7 +7,7 @@
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.3.4-brightgreen)
 ![MySQL](https://img.shields.io/badge/Database-MySQL%208%20%2F%20H2-blue)
 ![AWS S3](https://img.shields.io/badge/Storage-AWS%20S3%20%7C%20AES--256--GCM-amber)
-[![CI](https://github.com/thevibingteen/FileSphere/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/thevibingteen/FileSphere/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/thevibingteen/FileSphere/ci.yml?branch=main&label=CI&cacheSeconds=60)](https://github.com/thevibingteen/FileSphere/actions/workflows/ci.yml)
 
 > **B.Tech CSE Final-Year Major Project — Group G331**
 >
