@@ -26,7 +26,7 @@ flowchart TD
   V -->|Static HTML · CSS · JavaScript| U
   V -->|/api/* rewrite| R[Railway · Spring Boot API]
   R -->|Spring Data JPA| DB[(Railway MySQL)]
-  R -->|AWS SDK v2 · scoped IAM credentials| S3[(Private Amazon S3 bucket)]
+  R -->|AWS SDK v2 · scoped bucket policy| S3[(Private Amazon S3 bucket)]
   U -.->|Short-lived presigned PUT URLs\nfor multipart parts| S3
 ```
 

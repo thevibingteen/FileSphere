@@ -81,7 +81,7 @@ The following instructions preserve a second, self-managed hosting option. **Thi
 | `deploy/aws/*.json` | Scoped IAM policy (`s3:ListBucket` on bucket + 6 object actions), TLS-only bucket policy, bucket CORS policy for direct browser multipart PUTs, lifecycle rules, EC2 trust policy |
 | `.github/workflows/ci.yml` | GitHub runs all tests on every push |
 
-Replace `YOUR_BUCKET_NAME` in the JSON files and `your-filesphere-domain.example.com` in `deploy/aws/s3-cors.json` with your real bucket name and origin.
+These deployment templates are environment-specific. Before reusing them in another AWS account, replace the bucket ARN/name and allowed frontend origin with values for that environment. Do not apply a policy copied from another environment without reviewing its resource scope.
 
 ### 3.2 Step A — try it locally with Docker first
 Install Docker Desktop, then in the project folder:

@@ -2,7 +2,7 @@
 
 **Secure Cloud File Management with Behaviour-Based Ransomware Detection and Verified Disaster Recovery**
 
-[![CI](https://github.com/thevibingteen/FileSphere/actions/workflows/ci.yml/badge.svg)](https://github.com/thevibingteen/FileSphere/actions/workflows/ci.yml)
+
 ![Java](https://img.shields.io/badge/Java-17-orange)
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.3.4-brightgreen)
 ![MySQL](https://img.shields.io/badge/Database-MySQL%208%20%2F%20H2-blue)
